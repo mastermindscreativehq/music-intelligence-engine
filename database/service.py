@@ -1795,16 +1795,25 @@ class PersistenceService(AuthStoreMixin):
             aff = str(affiliation).strip().lower().replace("-", "_")
             has_aff_subq = "EXISTS (SELECT 1 FROM dj_affiliations da WHERE da.dj_id = djs.dj_id)"
             has_confirmed_aff = "((" + has_aff_subq + ") OR (station_key IS NOT NULL AND station_key <> '') OR (station_name IS NOT NULL AND station_name <> ''))"
+            # Independence evidence is TWO-VALUED, matching pg_store.list_djs.
+            # Typed JSON extraction (not LIKE: stored JSON has ": " spacing that
+            # the old LIKE patterns never matched). json_valid guards malformed
+            # text; COALESCE(..., 0) makes a missing key "no evidence", not NULL.
+            vj = "(CASE WHEN json_valid(verification) THEN verification END)"
+            indep_evidence = (
+                "COALESCE((json_extract(" + vj + ", '$.independence_status') = 'independent')"
+                " OR (json_type(" + vj + ", '$.independent') = 'true')"
+                " OR (json_extract(" + vj + ", '$.independent') = 'true')"
+                " OR (json_extract(" + vj + ", '$.affiliation') = 'independent'), 0)")
             if aff in ("radio_affiliated", "radioaffiliated", "affiliated", "radio", "station", "station_affiliated"):
                 clauses.append(has_confirmed_aff)
                 clauses.append("NOT EXISTS (SELECT 1 FROM dj_affiliations da2 WHERE da2.dj_id = djs.dj_id GROUP BY da2.dj_id HAVING COUNT(*) >= 2)")
             elif aff in ("multiple", "multi", "multiple_stations"):
                 clauses.append("EXISTS (SELECT 1 FROM dj_affiliations da2 WHERE da2.dj_id = djs.dj_id GROUP BY da2.dj_id HAVING COUNT(*) >= 2)")
             elif aff in ("independent", "indep", "solo", "unaffiliated"):
-                # affirmative evidence only
-                clauses.append("((LOWER(COALESCE(verification,'')) LIKE '%\"independence_status\":\"independent\"%') OR (LOWER(COALESCE(verification,'')) LIKE '%\"independent\":true%') OR (LOWER(COALESCE(verification,'')) LIKE '%affiliation\":\"independent\"%')) AND NOT " + has_confirmed_aff)
+                clauses.append(indep_evidence + " AND NOT " + has_confirmed_aff)
             elif aff in ("unknown", "affiliation_unknown", "unconfirmed"):
-                clauses.append("NOT ((LOWER(COALESCE(verification,'')) LIKE '%\"independence_status\":\"independent\"%') OR (LOWER(COALESCE(verification,'')) LIKE '%\"independent\":true%') OR (LOWER(COALESCE(verification,'')) LIKE '%affiliation\":\"independent\"%')) AND NOT " + has_confirmed_aff)
+                clauses.append("(NOT " + indep_evidence + ") AND NOT " + has_confirmed_aff)
             elif aff in ("needs_review", "needs review"):
                 clauses.append("(LOWER(COALESCE(verification,'')) LIKE '%needs_review%')")
             else:
