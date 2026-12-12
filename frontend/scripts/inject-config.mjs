@@ -48,6 +48,7 @@ const TEXT_FILES = [
   "js/views/dashboard.js",
   "js/views/djProfile.js",
   "js/views/djs.js",
+  "js/views/industryTargets.js",
   "js/views/opportunities.js",
   "js/views/stationLocation.js",
   "js/views/status.js",

@@ -49,11 +49,28 @@ function outreachRecipient(target) {
 }
 
 function channelRows(target) {
-  return (target.channels || []).map((channel) =>
-    el("div", { class: "dim evidence-row" },
-      el("strong", {}, channel.channel.replace(/_/g, " ")), ": ",
-      externalLink(channel.value, channel.value), " · source: ",
-      externalLink(channel.source_url, channel.source_url)));
+  return (target.channels || []).map((channel) => {
+    const source = channel.source_url
+      ? el("span", {}, " · source: ",
+        externalLink(channel.source_url, channel.source_url))
+      : null;
+    const value = channel.value
+      ? externalLink(channel.value, channel.value)
+      : el("span", {}, "—");
+    return el("div", { class: "dim evidence-row" },
+      el("strong", {}, String(channel.channel || "web").replace(/_/g, " ")), ": ",
+      value, source);
+  });
+}
+
+function qualification(target) {
+  const classification = target.verification
+    && target.verification.classification;
+  if (!classification) return null;
+  const verdict = classification.verdict || "unverified";
+  return el("div", { class: "dim" },
+    el("span", { class: "chip" }, verdict),
+    classification.reason ? ` ${classification.reason}` : null);
 }
 
 function targetCard(target, onChanged) {
@@ -83,6 +100,7 @@ function targetCard(target, onChanged) {
       el("span", { class: "dim" }, `${target.channel_count || 0} channels`)),
     target.role ? el("p", { class: "dim" }, target.role) : null,
     target.organization ? el("p", { class: "dim" }, target.organization) : null,
+    qualification(target),
     el("p", { class: "dim" }, `Evidence: ${(target.source_urls || []).length}`),
     channelRows(target),
     el("div", { class: "button-row" }, actions));
@@ -98,8 +116,10 @@ export function renderIndustryTargetsView(root) {
       const targets = data.industry_targets || [];
       content.replaceChildren(
         el("p", { class: "dim" }, `${data.total || 0} US targets found`),
-        targets.length ? targets.map((target) => targetCard(target, reload))
-          : el("div", { class: "banner-info" }, "No US targets match this category."),
+        ...(targets.length
+          ? targets.map((target) => targetCard(target, reload))
+          : [el("div", { class: "banner-info" },
+            "No US targets match this category.")]),
       );
     } catch (error) {
       content.replaceChildren(errorBanner(error));
