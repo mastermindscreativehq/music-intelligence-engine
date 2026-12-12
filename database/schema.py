@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 18
 
 MIGRATIONS: list[tuple[int, str]] = [
     (1, """
@@ -414,7 +414,8 @@ CREATE TABLE IF NOT EXISTS discovery_jobs (
     organization_type  TEXT NOT NULL,      -- 'dj' today; future target types
     config             TEXT NOT NULL,      -- JSON job configuration
     provider           TEXT,               -- 'serpapi_google' | 'djs_http_search:<host>' | ...
-    status             TEXT NOT NULL,      -- completed | completed_with_failures |
+    status             TEXT NOT NULL,      -- queued | running | completed |
+                                           -- completed_with_failures |
                                            -- not_configured | failed
     queries_run        INTEGER NOT NULL DEFAULT 0,
     candidates_found   INTEGER NOT NULL DEFAULT 0,
@@ -581,7 +582,95 @@ CREATE TABLE IF NOT EXISTS dj_affiliations (
 CREATE INDEX IF NOT EXISTS idx_dj_affil_dj ON dj_affiliations(dj_id);
 CREATE INDEX IF NOT EXISTS idx_dj_affil_station ON dj_affiliations(station_key);
 """),
+    # One-time OAuth sign-in handoff (mirror: postgres/0016). Holds a SHA-256
+    # hash of the code, never the code or a session token. A row is removed by
+    # the same statement that redeems it (DELETE ... RETURNING), so a replayed
+    # or concurrent redemption from another process gets nothing.
+    (17, """
+CREATE TABLE IF NOT EXISTS oauth_handoff (
+    code_hash  TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_handoff_expires
+    ON oauth_handoff(expires_at);
+"""),
+    (18, """
+CREATE TABLE IF NOT EXISTS industry_targets (
+    target_id        TEXT PRIMARY KEY,
+    category         TEXT NOT NULL CHECK (category IN (
+                       'playlist_curator',
+                       'music_blog',
+                       'label_ar',
+                       'festival_event',
+                       'influencer_creator',
+                       'other_target'
+                     )),
+    name             TEXT NOT NULL,
+    role             TEXT,
+    organization     TEXT,
+    platform         TEXT,
+    country          TEXT NOT NULL DEFAULT 'US',
+    state_or_region  TEXT,
+    city             TEXT,
+    genres           TEXT,
+    formats          TEXT,
+    source_urls      TEXT,
+    verification     TEXT,
+    discovered_at    TEXT,
+    last_observed_at TEXT,
+    first_stored_at  TEXT NOT NULL,
+    last_stored_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_industry_targets_category
+    ON industry_targets(category);
+CREATE INDEX IF NOT EXISTS idx_industry_targets_country
+    ON industry_targets(country);
+
+CREATE TABLE IF NOT EXISTS industry_target_channels (
+    target_id   TEXT NOT NULL REFERENCES industry_targets(target_id) ON DELETE CASCADE,
+    channel     TEXT NOT NULL CHECK (channel IN (
+                  'email', 'website', 'instagram', 'x', 'facebook',
+                  'youtube', 'spotify', 'submission_email', 'submission_page',
+                  'contact_page')),
+    value       TEXT NOT NULL,
+    source_url  TEXT NOT NULL,
+    verified_at TEXT,
+    PRIMARY KEY (target_id, channel, value)
+);
+CREATE INDEX IF NOT EXISTS idx_industry_target_channels_target
+    ON industry_target_channels(target_id);
+"""),
 ]
+
+
+def _apply_one_migration(conn: sqlite3.Connection, version: int, sql: str) -> None:
+    """Apply one migration atomically.
+
+    ``executescript()`` commits any open transaction before it runs and then
+    executes each statement in autocommit mode, so a surrounding ``with conn:``
+    cannot roll back a partially applied migration (a failure mid-way left the
+    early DDL applied while ``user_version`` stayed behind). Instead the script,
+    the version bump, and COMMIT run in one explicit transaction; any failure
+    rolls the whole migration back.
+
+    ``PRAGMA foreign_keys`` is a no-op inside a transaction, so table-rebuild
+    migrations that switch it off must do so BEFORE ``BEGIN``.
+    """
+    turn_fk_off = "foreign_keys=off" in sql.lower().replace(" ", "")
+    if turn_fk_off:
+        conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        conn.executescript(
+            "BEGIN IMMEDIATE;\n" + sql
+            + f"\nPRAGMA user_version={int(version)};\nCOMMIT;")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
 
 
 def apply_migrations(conn: sqlite3.Connection) -> int:
@@ -591,7 +680,5 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
     for version, sql in MIGRATIONS:
         if version <= current:
             continue
-        with conn:   # transactional migration
-            conn.executescript(sql)
-            conn.execute(f"PRAGMA user_version={int(version)}")
+        _apply_one_migration(conn, version, sql)
     return conn.execute("PRAGMA user_version").fetchone()[0]

@@ -210,8 +210,11 @@ class TestTwoFlowCallback(_ConfiguredOAuthCase):
         super().tearDown()
 
     def _session_token(self, redirect):
+        # The redirect carries a single-use handoff code, never the session token.
         from urllib.parse import parse_qs, urlparse
-        return parse_qs(urlparse(redirect).query)["auth"][0]
+        query = parse_qs(urlparse(redirect).query)
+        self.assertNotIn("auth", query)
+        return routes.redeem_auth_handoff(self.storage, query["oauth_code"][0])
 
     def _run(self, state, *, email="operator@example.com", google_id="g-1",
              scopes_seen=None, tokens=None):
@@ -244,7 +247,7 @@ class TestTwoFlowCallback(_ConfiguredOAuthCase):
         self.assertEqual(status, 200)
         self.assertEqual(scopes_seen[0], google_oauth.SIGNIN_SCOPES)
         redirect = body["data"]["redirect"]
-        self.assertTrue(redirect.startswith("/?oauth=connected&auth="))
+        self.assertTrue(redirect.startswith("/?oauth=connected&oauth_code="))
         token = self._session_token(redirect)
         session = self.svc.get_session(token)
         self.assertIsNotNone(session)
@@ -346,9 +349,16 @@ class TestAuthEndpointsFastAPI(unittest.TestCase):
          google_oauth.GOOGLE_REDIRECT_URI) = self._saved
 
     def _login(self, email):
-        response = self.client.post("/api/v1/auth/login", json={"email": email})
-        self.assertEqual(response.status_code, 200)
-        return response.json()["data"]["session"]["session_token"]
+        # Sign-in is Google OAuth only. Fixtures mint the session directly
+        # through the auth service; there is no email-only route to call.
+        svc = AuthService(self.storage)
+        user = svc.get_user_by_email(email) or svc.create_user(email)
+        return svc.create_session(user["user_id"])["session_token"]
+
+    def test_email_only_login_route_is_removed(self):
+        response = self.client.post(
+            "/api/v1/auth/login", json={"email": "anyone@example.test"})
+        self.assertEqual(response.status_code, 404)
 
     def _auth(self, token):
         return {"Authorization": f"Bearer {token}"}

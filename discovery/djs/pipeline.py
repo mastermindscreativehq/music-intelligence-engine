@@ -43,6 +43,7 @@ from urllib.parse import urlsplit
 from crawler.http import DEFAULT_USER_AGENT, FetchResult, StdlibHttpFetcher
 from crawler.pages import parse_html
 from crawler.urls import InvalidUrlError, canonical_domain, normalize_url
+from submissions.links import assert_public_url
 
 from discovery import events as ev
 from discovery.models import (
@@ -132,11 +133,16 @@ class DjsDiscoveryEngine:
     def __init__(self, provider: DiscoveryProvider, fetcher=None,
                  config: dict[str, Any] | None = None) -> None:
         self.provider = provider
+        # The default fetcher refuses non-public destinations (loopback,
+        # private, link-local/metadata, reserved) before any request, on
+        # redirect hops too. Candidate URLs come from search results, so they
+        # are untrusted. Injected fetchers are used as given.
         self.fetcher = fetcher or StdlibHttpFetcher(
             timeout_seconds=15.0,
             rate_limit_seconds=1.0,
             respect_robots=True,
             user_agent=DEFAULT_USER_AGENT,
+            url_guard=assert_public_url,
         )
         self.config = config or {}
 
@@ -233,6 +239,16 @@ class DjsDiscoveryEngine:
         ev.log_event(logger, ev.EVENT_PAGE_FETCHED,
                      url=homepage_url, ok=fetch.ok,
                      error_kind=fetch.error_kind)
+        if fetch.error_kind == "ssrf_blocked":
+            # A non-public destination is never a DJ source: drop the
+            # candidate rather than storing its address as provenance.
+            result.failures.append(Failure(
+                stage="homepage_fetch",
+                error_kind="ssrf_blocked",
+                message=fetch.error_message or "non-public address refused",
+                url=homepage_url,
+            ))
+            return None
         if not fetch.ok:
             # No fabrication: a DJ whose site can't be fetched keeps ONLY the
             # facts observed on the public seed/candidate page — no channels.

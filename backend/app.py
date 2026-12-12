@@ -106,7 +106,14 @@ DEFAULT_LIMIT = 50
 # cross-origin. The allowed origins (production default + MIE_CORS_ORIGINS)
 # are shared with every server layer via ``backend.routes.console_origins`` so
 # the FastAPI app, the reference server and the operator webapp agree.
-from backend.routes import console_origins  # noqa: E402
+from backend.routes import (  # noqa: E402
+    automation_auth_ok, console_origins, redeem_auth_handoff)
+
+_AUTOMATION_401_MESSAGE = (
+    "an Authorization: Bearer token matching MIE_AUTOMATION_TOKEN "
+    "is required for automation endpoints")
+from backend.storage_config import (  # noqa: E402
+    env_db_path, env_dsn, resolve_storage)
 
 
 class StationNotFound(Exception):
@@ -263,7 +270,8 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
     # MRO resolution keeps the specific TrackTooLarge/TrackRejected
     # handlers winning over this generic ValueError mapping.
     app.add_exception_handler(ValueError, _bad_value)
-    app.add_exception_handler(TypeError, _bad_value)
+    # TypeError is an internal fault, not a client error: it is intentionally NOT
+    # mapped to 400 (it surfaces as a 500, matching the stdlib dispatcher).
 
     @app.exception_handler(RequestValidationError)
     async def _bad_request(request: Request,
@@ -317,17 +325,17 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
             raise Unauthorized("not logged in")
         return user
 
-    @app.post("/api/v1/auth/login")
-    async def auth_login(request: Request):
+    @app.post("/api/v1/auth/handoff")
+    async def auth_handoff(request: Request):
+        # Redeem the single-use code from the Google callback (see routes).
         payload = await _json_request(request)
-        email = str(payload.get("email") or "").strip().lower()
-        if not email:
-            raise ValueError("email required")
-        from auth.service import AuthService
-        svc = AuthService(storage)
-        user = svc.get_user_by_email(email) or svc.create_user(email)
-        sess = svc.create_session(user["user_id"])
-        return success_body({"user": {"user_id": user["user_id"], "email": user["email"], "name": user.get("name")}, "session": sess})
+        code = str(payload.get("code") or "").strip()
+        token = redeem_auth_handoff(storage, code)
+        if not token:
+            return _json(401, error_body(
+                "handoff_invalid",
+                "sign-in handoff expired or was already used"))
+        return success_body({"session": {"session_token": token}})
 
     @app.post("/api/v1/auth/logout")
     async def auth_logout(request: Request):
@@ -527,15 +535,19 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
                       category: str | None = None,
                       qualification_status: str | None = None,
                       review_status: str | None = None):
+        # Forward the qualification/type filters only when they are set. The
+        # SQLite service does not implement them, so an unfiltered request must
+        # not pass them at all (it previously failed with TypeError on every call).
+        extra = {k: v for k, v in (("station_type", station_type), ("category", category),
+                                   ("qualification_status", qualification_status),
+                                   ("review_status", review_status)) if v is not None}
         if status is None:
             rows, total, dev_excluded, quarantined_excluded = storage.list_stations(
                 limit=limit, offset=offset, q=q, status=None, genre=genre,
                 format_filter=format, country=country,
                 min_confidence=min_confidence, exclude_dev=True,
                 exclude_quarantined=True,
-                station_type=station_type, category=category,
-                qualification_status=qualification_status,
-                review_status=review_status)
+                **extra)
         else:
             # A status filter refines the SAME normal listing and must never
             # re-admit dev fixtures or quarantined rows.
@@ -544,9 +556,7 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
                 format_filter=format, country=country,
                 min_confidence=min_confidence, exclude_dev=True,
                 exclude_quarantined=True,
-                station_type=station_type, category=category,
-                qualification_status=qualification_status,
-                review_status=review_status)
+                **extra)
         return success_body({
             "stations": [station_summary(r) for r in rows],
             "total": total, "limit": limit, "offset": offset,
@@ -637,6 +647,11 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
 
     @app.post("/api/v1/ingest")
     async def ingest(request: Request):
+        # Unauthenticated intelligence writes could forge qualification and
+        # readiness verdicts. Automation-only, fail-closed.
+        if not _check_automation_auth(request):
+            return _json(401, error_body("unauthorized",
+                                         _AUTOMATION_401_MESSAGE))
         try:
             raw = await request.body()
             payload = json.loads(raw.decode("utf-8")) if raw else None
@@ -817,7 +832,9 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
             view["identity_key"], view["submission"], last_checks))
 
     @app.post("/api/v1/stations/{key}/submission/checks")
-    def run_submission_checks(key: str):
+    def run_submission_checks(key: str, request: Request):
+        # Triggers outbound fetches and writes check rows: operator only.
+        _require_session(request)
         _require_station(key)
         summary = submission_service.run_link_checks(
             storage, link_fetcher, key, allow_private=allow_private)
@@ -853,11 +870,12 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
                       offset: int = Query(0, ge=0),
                       status: str | None = None):
         user = _require_session(request)
-        rows, total = outreach_service.list_outreach(
+        rows, total, dev_excluded = outreach_service.list_outreach(
             storage, limit=limit, offset=offset, status=status,
-            owner_user_id=user["user_id"])
+            exclude_dev=True, owner_user_id=user["user_id"])
         return success_body({"outreach": rows, "total": total,
-                             "limit": limit, "offset": offset})
+                             "limit": limit, "offset": offset,
+                             "dev_fixtures_excluded": dev_excluded})
 
     @app.get("/api/v1/outreach/{outreach_id}")
     def get_outreach(outreach_id: str, request: Request):
@@ -976,14 +994,8 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
     # station pipeline. Station fields are optional metadata only.
 
     def _check_automation_auth(request: Request) -> bool:
-        expected = os.environ.get("MIE_AUTOMATION_TOKEN", "").strip()
-        if not expected:
-            return True
-        auth = request.headers.get("authorization", "")
-        if not auth.startswith("Bearer "):
-            return False
-        import hmac
-        return hmac.compare_digest(auth[7:].strip(), expected)
+        # Same fail-closed gate as the stdlib dispatcher (backend.routes).
+        return automation_auth_ok(request.headers.get("authorization"))
 
     @app.get("/api/v1/djs")
     def list_djs(limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
@@ -1021,6 +1033,10 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
 
     @app.post("/api/v1/djs", status_code=201)
     async def create_dj(request: Request):
+        # Creating DJ records is a data write: automation-only.
+        if not _check_automation_auth(request):
+            return _json(401, error_body("unauthorized",
+                                         _AUTOMATION_401_MESSAGE))
         payload = await _json_request(request)
         dj = dj_service.create_dj(storage, payload=payload)
         return success_body(dj_service.dj_detail(storage, dj["dj_id"]))
@@ -1030,6 +1046,10 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
         # Independent public-web DJ discovery, kept fully separate from the
         # radio-station pipeline. Honest contract: a real provider must be
         # configured, or this returns 503 — never a fabricated/fixture result.
+        # Spends SerpAPI credits: automation-only, checked before anything else.
+        if not _check_automation_auth(request):
+            return _json(401, error_body("unauthorized",
+                                         _AUTOMATION_401_MESSAGE))
         try:
             from discovery.djs.selector import select_djs_discovery_provider
             from discovery.djs.pipeline import DjsDiscoveryEngine
@@ -1045,12 +1065,34 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
                 "DJS_SEARCH_BASE_URL / DJS_SEARCH_API_KEY (see .env.example)"))
         payload = await _json_request(request)
         request = DiscoveryRequest.from_dict(payload)
+        # Paid search: reserve the daily/per-run budget before the first request
+        # and record the call in the ledger (see discovery.spend).
+        from discovery.djs.jobs import begin_sync_discover, finish_sync_discover
+        from discovery.spend import SpendCapExceeded
+        try:
+            run = begin_sync_discover(storage, provider, request)
+        except SpendCapExceeded as exc:
+            return _json(429, error_body("spend_cap_reached", str(exc)))
         engine = DjsDiscoveryEngine(provider, fetcher=discover_fetcher)
-        result = engine.run(request)
+        try:
+            result = engine.run(request)
+        except Exception as exc:
+            finish_sync_discover(storage, run, provider, status="failed",
+                                 error=f"{type(exc).__name__}: {exc}")
+            raise
         if result.failures:
+            finish_sync_discover(
+                storage, run, provider, status="completed_with_failures",
+                candidates=len(result.records), failures=len(result.failures))
             return _json(502, error_body("dj_discovery_provider_error",
                                          "; ".join(str(f.message) for f in result.failures)))
-        report = dj_service.ingest_djs(storage, result.records)
+        report = dj_service.ingest_dj_discovery(storage, result.records)
+        finish_sync_discover(
+            storage, run, provider, status="completed",
+            candidates=len(result.records),
+            ingested=int(report["created"]) + int(report["merged"]),
+            duplicates=int(report["duplicates_removed"]) + int(report["merged"]),
+            failures=len(report["failures"]))
         return success_body(report)
 
     # -- Phase 11: automation discovery jobs ----------------------------------
@@ -1071,7 +1113,11 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
         org_type, config = prepare_discovery_job(payload)
         run_id = "job_" + uuid.uuid4().hex[:24]
         started_at = utc_now_iso()
-        scheduler.submit(run_id, org_type, config, started_at)
+        from discovery.spend import SpendCapExceeded
+        try:
+            scheduler.submit(run_id, org_type, config, started_at)
+        except SpendCapExceeded as exc:
+            return _json(429, error_body("spend_cap_reached", str(exc)))
         return _json(202, success_body({
             "run_id": run_id,
             "organization_type": org_type,
@@ -1093,6 +1139,14 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
         run = {"job_type": f"{run['organization_type']}_discovery", **run}
         return success_body(run)
 
+    @app.get("/api/v1/discovery/audit")
+    def discovery_audit(request: Request):
+        if not _check_automation_auth(request):
+            return _json(401, error_body("unauthorized",
+                                         _AUTOMATION_401_MESSAGE))
+        from discovery.audit import build_discovery_audit
+        return success_body(build_discovery_audit(storage))
+
     @app.get("/api/v1/djs/{dj_id}")
     def get_dj(dj_id: str):
         detail = dj_service.dj_detail(storage, dj_id)
@@ -1101,7 +1155,9 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
         return success_body(detail)
 
     @app.delete("/api/v1/djs/{dj_id}")
-    def delete_dj(dj_id: str):
+    def delete_dj(dj_id: str, request: Request):
+        # Removing a shared DJ record is an operator action: session first.
+        _require_session(request)
         if dj_service.dj_detail(storage, dj_id) is None:
             raise DjNotFound(f"unknown dj {dj_id!r}")
         storage.delete_dj(dj_id)
@@ -1112,22 +1168,13 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
 
 def build_storage(db_path: str | None = None,
                   pg_dsn: str | None = None):
-    """SQLite via --db/MIE_DATABASE_PATH; PostgreSQL via --dsn/MIE_PG_DSN.
+    """Delegates to ``backend.storage_config.resolve_storage``.
 
-    Precedence is deterministic: an explicit ``db_path`` ALWAYS wins over a
-    PostgreSQL DSN, so an operator who asks for a local SQLite database never
-    silently connects to PostgreSQL just because ``MIE_PG_DSN`` is present in
-    the environment. A configured DSN is used only when no local database was
-    requested.
+    A configured PostgreSQL DSN wins. SQLite is used only for intentional local
+    operation and is never used on a hosted deployment. Missing configuration
+    raises ``StorageConfigError`` (no silent fallback).
     """
-    if db_path:
-        from database.service import PersistenceService
-        return PersistenceService(db_path)
-    if pg_dsn:
-        from database.pg_store import PostgresStorage
-        return PostgresStorage(dsn=pg_dsn)
-    raise SystemExit(
-        "--db or MIE_DATABASE_PATH (or --dsn / MIE_PG_DSN) is required")
+    return resolve_storage(db_path=db_path, pg_dsn=pg_dsn)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1157,7 +1204,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=default_port)
     args = parser.parse_args(argv)
 
-    storage = build_storage(args.db, args.dsn)
+    storage = resolve_storage(db_path=args.db, pg_dsn=args.dsn or env_dsn())
     app = create_app(storage)
     import uvicorn
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
@@ -1185,9 +1232,10 @@ _APP: dict = {}
 
 
 def _resolve_uvicorn_storage():
-    pg_dsn = os.environ.get("MIE_PG_DSN") or os.environ.get("DATABASE_URL")
-    db_path = os.environ.get("MIE_DATABASE_PATH")
-    return build_storage(db_path=db_path, pg_dsn=pg_dsn)
+    # PostgreSQL (MIE_PG_DSN, else DATABASE_URL) is always preferred. SQLite is
+    # never used on a hosted deployment; a missing production DSN raises
+    # StorageConfigError at startup instead of silently falling back.
+    return resolve_storage(db_path=env_db_path(), pg_dsn=env_dsn())
 
 
 def __getattr__(name: str):

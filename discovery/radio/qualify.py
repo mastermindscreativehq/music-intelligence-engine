@@ -293,7 +293,7 @@ _SITE_SELF_REFERENCE_RE = re.compile(
 _SITE_INFO_RE = re.compile(
     r"\b("
     r"how to start a radio station|history of radio|radio technology|"
-    r"careers?\b.{0,30}\b(?:radio|broadcast)|jobs?\b.{0,30}\broadio|"
+    r"careers?\b.{0,30}\b(?:radio|broadcast)|jobs?\b.{0,30}\bradio|"
     r"radio school|study radio|radio courses"
     r")\b",
     re.I,

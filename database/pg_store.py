@@ -111,6 +111,11 @@ _STATION_EXCLUDED_SQL = (
 _STATION_HIDDEN_SQL = (
     "(" + _STATION_QUARANTINED_SQL + " OR " + _STATION_EXCLUDED_SQL + ")")
 
+# Mirror of database.service._QUARANTINE_FILTER_VALUES: qualification filter
+# values that ask FOR quarantined rows, so that part of the hide is dropped.
+_QUARANTINE_FILTER_VALUES = (
+    "needs_review", "review", "needs-review", "rejected", "reject")
+
 _JSON = frozenset({
     "classification_evidence", "formats", "genres", "genre_evidence",
     "social_urls", "source_urls", "confidence_reasons", "raw_metadata",
@@ -222,6 +227,15 @@ def _dj_channel_from_row(row: dict) -> dict:
         "source_url": row["source_url"],
         "verified_at": row["verified_at"],
     }
+
+
+def _industry_target_from_row(row: dict) -> dict:
+    """Payload keys and JSON defaults identical to the SQLite backend."""
+    item = dict(row)
+    for column in ("genres", "formats", "source_urls"):
+        item[column] = _j(item[column], [])
+    item["verification"] = _j(item["verification"], {})
+    return item
 
 
 class PostgresStorage(AuthStoreMixin):
@@ -610,6 +624,62 @@ class PostgresStorage(AuthStoreMixin):
 
     # -- read side ---------------------------------------------------------------
 
+    def list_stations_audit(self, limit: int = 500, offset: int = 0) \
+            -> tuple[list[dict], int]:
+        """Return only columns required by the read-only discovery audit."""
+        with self._guard() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) AS n FROM organizations")
+            total = int(cur.fetchone()["n"])
+            cur.execute(
+                """SELECT identity_key, name, website, domain, identity_kind,
+                        status, first_stored_at,
+                        COALESCE(raw_metadata::jsonb->'qualification'->>'verdict','')
+                            AS qualification_verdict,
+                        COALESCE(raw_metadata::jsonb->'exclusion'->>'active','false')
+                            AS exclusion_active,
+                        (source_urls IS NOT NULL AND source_urls <> '[]'::jsonb)
+                            AS has_source_urls
+                   FROM organizations
+                  ORDER BY identity_key
+                  LIMIT %s OFFSET %s""", (int(limit), int(offset)))
+            rows = []
+            for row in cur.fetchall():
+                rows.append({
+                    "identity_key": row["identity_key"],
+                    "name": row["name"], "website": row["website"],
+                    "domain": row["domain"],
+                    "identity_kind": row["identity_kind"],
+                    "status": row["status"],
+                    "source_urls": ["__present__"]
+                        if row["has_source_urls"] else [],
+                    "raw_metadata": {
+                        "qualification": {"verdict": row["qualification_verdict"]},
+                        "exclusion": {"active": row["exclusion_active"]},
+                    },
+                    "first_stored_at": row["first_stored_at"],
+                })
+        return rows, total
+
+    def audit_station_visibility(self) -> tuple[int, int, int]:
+        """Count the audit listing buckets without sorting or selecting rows."""
+        visible_sql = (
+            f"({_DEV_FIXTURE_EXCLUSION_SQL}) AND "
+            f"NOT ({_STATION_HIDDEN_SQL})")
+        with self._guard() as conn:
+            cur = conn.cursor()
+            cur.execute(f"SELECT COUNT(*) AS n FROM organizations WHERE {visible_sql}")
+            visible = int(cur.fetchone()["n"])
+            cur.execute(
+                f"SELECT COUNT(*) AS n FROM organizations "
+                f"WHERE NOT ({_DEV_FIXTURE_EXCLUSION_SQL})")
+            fixtures = int(cur.fetchone()["n"])
+            cur.execute(
+                f"SELECT COUNT(*) AS n FROM organizations "
+                f"WHERE ({_STATION_HIDDEN_SQL})")
+            hidden = int(cur.fetchone()["n"])
+        return visible, fixtures, hidden
+
     def list_stations(self, limit: int = 50, offset: int = 0,
                       q: str | None = None,
                       status: str | None = None,
@@ -674,11 +744,24 @@ class PostgresStorage(AuthStoreMixin):
         base_where = " AND ".join(clauses)
         where = f"WHERE {base_where}" if base_where else ""
 
+        # Mirror of the SQLite filter: an explicit quarantine filter or an
+        # explicit "excluded" review filter drops only its own part of the hide.
+        qs_norm = str(qualification_status or "").strip().lower()
+        rs_norm = str(review_status or "").strip().lower()
+        hide_parts = []
+        if exclude_quarantined:
+            if qs_norm not in _QUARANTINE_FILTER_VALUES \
+                    and rs_norm not in ("needs_review", "review"):
+                hide_parts.append(_STATION_QUARANTINED_SQL)
+            if rs_norm != "excluded":
+                hide_parts.append(_STATION_EXCLUDED_SQL)
+        hide_sql = " OR ".join(hide_parts)
+
         visible_clauses = list(clauses)
         if exclude_dev:
             visible_clauses.append("(" + _DEV_FIXTURE_EXCLUSION_SQL + ")")
-        if exclude_quarantined:
-            visible_clauses.append("NOT (" + _STATION_HIDDEN_SQL + ")")
+        if hide_sql:
+            visible_clauses.append("NOT (" + hide_sql + ")")
         visible_where = (
             "WHERE " + " AND ".join(visible_clauses)
             if visible_clauses else "")
@@ -708,11 +791,11 @@ class PostgresStorage(AuthStoreMixin):
                     params)
                 dev_excluded = int(cur.fetchone()["n"])
             quarantined_excluded = 0
-            if exclude_quarantined:
+            if hide_sql:
                 q_where = (
-                    f"WHERE {base_where} AND {_STATION_HIDDEN_SQL}"
+                    f"WHERE {base_where} AND ({hide_sql})"
                     if base_where
-                    else f"WHERE {_STATION_HIDDEN_SQL}")
+                    else f"WHERE ({hide_sql})")
                 cur.execute(
                     f"SELECT COUNT(*) AS n FROM organizations {q_where}",
                     params)
@@ -973,6 +1056,45 @@ class PostgresStorage(AuthStoreMixin):
             "started_at": row["started_at"],
             "completed_at": row["completed_at"] or None,
         }
+
+    def list_discovery_jobs(self, limit: int = 200) -> list[dict]:
+        """Newest-first stored discovery job runs (read-only, for audit)."""
+        with self._lock:
+            self._ensure_connection()
+            cur = self._conn.cursor()
+            cur.execute(
+                "SELECT * FROM discovery_jobs ORDER BY started_at DESC, "
+                "run_id DESC LIMIT %s", (int(limit),))
+            rows = cur.fetchall()
+            self._conn.commit()
+        return [{
+            "run_id": row["run_id"],
+            "organization_type": row["organization_type"],
+            "provider": row["provider"],
+            "status": row["status"],
+            "queries_run": int(row["queries_run"]),
+            "candidates_found": int(row["candidates_found"]),
+            "records_ingested": int(row["records_ingested"]),
+            "duplicates": int(row["duplicates"]),
+            "failures": int(row["failures"]),
+            "error": row["error_message"],
+            "started_at": row["started_at"],
+            "completed_at": row["completed_at"] or None,
+        } for row in rows]
+
+    def list_ingestion_runs(self, limit: int = 200) -> list[dict]:
+        """Newest-first ingestion runs with their source (read-only, audit)."""
+        with self._lock:
+            self._ensure_connection()
+            cur = self._conn.cursor()
+            cur.execute(
+                "SELECT run_id, source, started_at, completed_at, "
+                "records_accepted, records_failed FROM ingestion_runs "
+                "ORDER BY started_at DESC, run_id DESC LIMIT %s",
+                (int(limit),))
+            rows = cur.fetchall()
+            self._conn.commit()
+        return [dict(row) for row in rows]
 
     # -- submission assets + link accessibility (Phase 8) -----------------------
 
@@ -1362,6 +1484,59 @@ class PostgresStorage(AuthStoreMixin):
 
     # -- Phase 4: DJ intelligence ---------------------------------------------
 
+    def list_djs_audit(self, limit: int = 500, offset: int = 0) \
+            -> tuple[list[dict], int]:
+        """Return only columns required by the read-only discovery audit."""
+        with self._guard() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) AS n FROM djs")
+            total = int(cur.fetchone()["n"])
+            cur.execute(
+                """SELECT dj_id, name, station_name, platform, first_stored_at,
+                        COALESCE(verification::jsonb->'classification'->>'verdict','')
+                            AS classification_verdict,
+                        COALESCE(verification::jsonb->>'discovered_from','')
+                            AS discovered_from,
+                        COALESCE(verification::jsonb->>'fixture','false')
+                            AS fixture,
+                        (source_urls IS NOT NULL AND source_urls <> '[]'::jsonb)
+                            AS has_source_urls
+                   FROM djs
+                  ORDER BY dj_id
+                  LIMIT %s OFFSET %s""", (int(limit), int(offset)))
+            rows = [{
+                "dj_id": row["dj_id"], "name": row["name"],
+                "station_name": row["station_name"],
+                "platform": row["platform"],
+                "source_urls": ["__present__"]
+                    if row["has_source_urls"] else [],
+                "verification": {
+                    "classification": {"verdict": row["classification_verdict"]},
+                    "discovered_from": row["discovered_from"],
+                    "fixture": row["fixture"] == "true",
+                },
+                "first_stored_at": row["first_stored_at"],
+            } for row in cur.fetchall()]
+        return rows, total
+
+    def audit_dj_visibility(self) -> tuple[int, int, int]:
+        """Count the DJ audit listing buckets without sorting or selecting rows."""
+        with self._guard() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"SELECT COUNT(*) AS n FROM djs WHERE "
+                f"({_DEV_DJ_FIXTURE_EXCLUSION_SQL}) AND "
+                f"NOT ({_DJ_REJECTED_SQL})")
+            visible = int(cur.fetchone()["n"])
+            cur.execute(
+                f"SELECT COUNT(*) AS n FROM djs "
+                f"WHERE NOT ({_DEV_DJ_FIXTURE_EXCLUSION_SQL})")
+            fixtures = int(cur.fetchone()["n"])
+            cur.execute(
+                f"SELECT COUNT(*) AS n FROM djs WHERE {_DJ_REJECTED_SQL}")
+            rejected = int(cur.fetchone()["n"])
+        return visible, fixtures, rejected
+
     def list_djs(self, limit: int = 50, offset: int = 0,
                  q: str | None = None,
                  genre: str | None = None,
@@ -1541,6 +1716,119 @@ class PostgresStorage(AuthStoreMixin):
             cur.execute("SELECT * FROM djs WHERE dj_id=%s", (dj_id,))
             row = cur.fetchone()
         return _dj_from_row(row) if row else None
+
+    def get_industry_target_channels(self, target_id: str) -> list[dict]:
+        with self._guard() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT channel, value, source_url, verified_at "
+                "FROM industry_target_channels WHERE target_id=%s "
+                "ORDER BY channel, value", (target_id,))
+            return [{
+                "channel": row["channel"],
+                "value": row["value"],
+                "source_url": row["source_url"],
+                "verified_at": row["verified_at"],
+            } for row in cur.fetchall()]
+
+    def list_industry_targets(
+        self, *, category: str | None = None, country: str | None = None,
+        limit: int = 100, offset: int = 0,
+    ) -> tuple[list[dict], int]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if category:
+            clauses.append("category = %s")
+            params.append(category.strip().lower())
+        if country:
+            clauses.append("UPPER(COALESCE(country, '')) = %s")
+            params.append(country.strip().upper())
+        where_sql = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self._guard() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"SELECT COUNT(*) AS n FROM industry_targets{where_sql}",
+                params)
+            total = int(cur.fetchone()["n"])
+            cur.execute(
+                f"SELECT * FROM industry_targets{where_sql} "
+                "ORDER BY first_stored_at DESC, target_id ASC "
+                "LIMIT %s OFFSET %s", [*params, int(limit), int(offset)])
+            items = [_industry_target_from_row(row) for row in cur.fetchall()]
+        return items, total
+
+    def save_industry_target(
+        self, record: dict, channels: list[dict] | None = None
+    ) -> None:
+        """Upsert one industry target and replace its source-backed channels."""
+        now = utc_now_iso()
+        channels = channels or []
+        target_id = record["target_id"]
+        with self._lock:
+            self._ensure_connection()
+            cur = self._conn.cursor()
+            cur.execute(
+                "SELECT first_stored_at FROM industry_targets "
+                "WHERE target_id=%s", (target_id,))
+            existing = cur.fetchone()
+            first_stored = existing["first_stored_at"] if existing else now
+            cur.execute(
+                """
+                INSERT INTO industry_targets(
+                    target_id, category, name, role, organization, platform,
+                    country, state_or_region, city, genres, formats,
+                    source_urls, verification, discovered_at,
+                    last_observed_at, first_stored_at, last_stored_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb,
+                        %s, %s, %s, %s)
+                ON CONFLICT(target_id) DO UPDATE SET
+                    category=EXCLUDED.category, name=EXCLUDED.name,
+                    role=EXCLUDED.role, organization=EXCLUDED.organization,
+                    platform=EXCLUDED.platform, country=EXCLUDED.country,
+                    state_or_region=EXCLUDED.state_or_region,
+                    city=EXCLUDED.city, genres=EXCLUDED.genres,
+                    formats=EXCLUDED.formats, source_urls=EXCLUDED.source_urls,
+                    verification=EXCLUDED.verification,
+                    discovered_at=EXCLUDED.discovered_at,
+                    last_observed_at=EXCLUDED.last_observed_at,
+                    first_stored_at=EXCLUDED.first_stored_at,
+                    last_stored_at=EXCLUDED.last_stored_at
+                """,
+                (target_id, record["category"], record["name"],
+                 record.get("role"), record.get("organization"),
+                 record.get("platform"),
+                 (record.get("country") or "US").strip().upper(),
+                 record.get("state_or_region"), record.get("city"),
+                 _dumps(record.get("genres") or []),
+                 _dumps(record.get("formats") or []),
+                 _dumps(record.get("source_urls") or []),
+                 _dumps(record.get("verification") or {}),
+                 record.get("discovered_at") or now,
+                 record.get("last_observed_at") or now,
+                 first_stored, str(record.get("last_stored_at") or now)))
+            cur.execute(
+                "DELETE FROM industry_target_channels WHERE target_id=%s",
+                (target_id,))
+            for channel in channels:
+                value = (channel.get("value") or "").strip()
+                source_url = (channel.get("source_url") or "").strip()
+                if not value or not source_url:
+                    continue
+                cur.execute(
+                    "INSERT INTO industry_target_channels(" 
+                    "target_id, channel, value, source_url, verified_at) "
+                    "VALUES (%s, %s, %s, %s, %s)",
+                    (target_id, channel.get("channel"), value, source_url,
+                     channel.get("verified_at")))
+
+    def delete_industry_target(self, target_id: str) -> str | None:
+        with self._lock:
+            self._ensure_connection()
+            cur = self._conn.cursor()
+            cur.execute(
+                "DELETE FROM industry_targets WHERE target_id=%s", (target_id,))
+        return target_id if cur.rowcount else None
 
     def get_dj_channels(self, dj_id: str) -> list[dict]:
         with self._guard() as conn:

@@ -25,13 +25,17 @@ responses carry opaque ids only — never storage locations.
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
 import re
+import secrets
 import uuid
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
+from backend.storage_config import is_hosted_production
 from backend.contracts import (
     contacts_payload,
     dj_detail,
@@ -67,9 +71,11 @@ DEFAULT_LIMIT = 50
 # never surface in the list response.
 
 LIST_PARAMS = ("limit", "offset", "q", "status", "genre", "format",
-               "country", "min_confidence")
+               "country", "min_confidence", "station_type", "category",
+               "qualification_status", "review_status")
 DJ_PARAMS = ("limit", "offset", "q", "genre", "country", "location",
              "station", "sort", "order")
+INDUSTRY_TARGET_PARAMS = ("limit", "offset", "category", "country")
 # Phase 4c: independent public-web DJ discovery. This crawler independently
 # seeks live candidates and is deliberately never radio-station-derived.
 DJ_DISCOVER_PARAMS = ("limit", "offset", "q", "country", "location",
@@ -99,6 +105,10 @@ class OutreachNotFound(Exception):
 
 class DjNotFound(Exception):
     """Unknown DJ id; converted to a 404 envelope."""
+
+
+class IndustryTargetNotFound(Exception):
+    """Unknown industry target id; converted to a 404 envelope."""
 
 
 # (method, pattern, path_template, query_params)
@@ -178,8 +188,8 @@ ROUTE_TABLE = (
     # live public-web candidates (never radio-station-derived).
     ("POST", re.compile(r"^/api/v1/djs/discover$"),
      "/api/v1/djs/discover", DJ_DISCOVER_PARAMS),
-    ("POST", re.compile(r"^/api/v1/auth/login$"),
-     "/api/v1/auth/login", ()),
+    ("POST", re.compile(r"^/api/v1/auth/handoff$"),
+     "/api/v1/auth/handoff", ()),
     ("POST", re.compile(r"^/api/v1/auth/logout$"),
      "/api/v1/auth/logout", ()),
     ("GET", re.compile(r"^/api/v1/auth/me$"),
@@ -208,6 +218,17 @@ ROUTE_TABLE = (
      "/api/v1/djs/{dj_id}", ()),
     ("DELETE", re.compile(r"^/api/v1/djs/(?P<dj_id>dj_[0-9a-f]+)$"),
      "/api/v1/djs/{dj_id}", ()),
+    ("GET", re.compile(r"^/api/v1/industry-targets$"),
+     "/api/v1/industry-targets", INDUSTRY_TARGET_PARAMS),
+    ("GET", re.compile(
+        r"^/api/v1/industry-targets/(?P<target_id>tgt_[0-9a-f]+)/channels$"),
+     "/api/v1/industry-targets/{target_id}/channels", ()),
+    ("GET", re.compile(
+        r"^/api/v1/industry-targets/(?P<target_id>tgt_[0-9a-f]+)$"),
+     "/api/v1/industry-targets/{target_id}", ()),
+    ("DELETE", re.compile(
+        r"^/api/v1/industry-targets/(?P<target_id>tgt_[0-9a-f]+)$"),
+     "/api/v1/industry-targets/{target_id}", ()),
     # Phase 11: automation discovery jobs — a scheduled, ledger-backed
     # discovery run exposed for n8n (or any scheduler). Optional shared
     # secret (MIE_AUTOMATION_TOKEN) via Authorization: Bearer; enforced
@@ -217,6 +238,10 @@ ROUTE_TABLE = (
     ("GET",
      re.compile(r"^/api/v1/discovery/jobs/(?P<run_id>job_[0-9a-f]+)$"),
      "/api/v1/discovery/jobs/{run_id}", ()),
+    # Read-only discovery data audit (automation-token gated). Never calls a
+    # provider and never writes; see discovery.audit.
+    ("GET", re.compile(r"^/api/v1/discovery/audit$"),
+     "/api/v1/discovery/audit", ()),
 )
 
 
@@ -284,24 +309,50 @@ def _parse_ingest_body(body: bytes | None) -> tuple[list, str]:
     return payload["records"], source or "api"
 
 
-def _automation_token_ok(headers) -> bool:
-    """Optional shared-secret gate for the automation endpoints.
+AUTOMATION_TOKEN_ENV = "MIE_AUTOMATION_TOKEN"
+# Explicit local-development opt-out. Ignored on any hosted deployment.
+AUTOMATION_LOCAL_OPTOUT_ENV = "MIE_ALLOW_UNAUTHENTICATED_AUTOMATION"
 
-    Returns True when ``MIE_AUTOMATION_TOKEN`` is not configured (the gate
-    is off). When configured, an exactly-matching ``Authorization: Bearer``
-    header must be present; comparison is constant-time and the token value
-    is never logged or echoed.
-    """
-    expected = os.environ.get("MIE_AUTOMATION_TOKEN", "").strip()
-    if not expected:
-        return True
-    raw = headers.get("Authorization") if headers is not None else None
-    if not isinstance(raw, str):
+
+def _automation_local_optout() -> bool:
+    """True only for an explicit opt-out on a NON-hosted (local) deployment."""
+    if is_hosted_production():
         return False
-    scheme, _, credential = raw.partition(" ")
+    flag = os.environ.get(AUTOMATION_LOCAL_OPTOUT_ENV, "").strip().lower()
+    return flag in ("1", "true", "yes")
+
+
+def automation_auth_ok(authorization) -> bool:
+    """Shared gate for the automation endpoints (job submit AND job status).
+
+    Fails CLOSED, like the operator gate: with no ``MIE_AUTOMATION_TOKEN``
+    configured every request is refused. The only unauthenticated mode is an
+    explicit local-development opt-out (``MIE_ALLOW_UNAUTHENTICATED_AUTOMATION=1``),
+    which is refused on any hosted deployment. When a token is configured, an
+    exactly matching ``Authorization: Bearer`` header is required; the comparison
+    is constant-time and the token value is never logged or echoed.
+    """
+    expected = os.environ.get(AUTOMATION_TOKEN_ENV, "").strip()
+    if not expected:
+        return _automation_local_optout()
+    if not isinstance(authorization, str):
+        return False
+    scheme, _, credential = authorization.partition(" ")
     if scheme.strip().lower() != "bearer" or not credential.strip():
         return False
     return hmac.compare_digest(credential.strip(), expected)
+
+
+def _automation_token_ok(headers) -> bool:
+    raw = headers.get("Authorization") if headers is not None else None
+    return automation_auth_ok(raw)
+
+
+def _automation_unauthorized() -> dict:
+    return error_body(
+        "unauthorized",
+        "an Authorization: Bearer token matching MIE_AUTOMATION_TOKEN "
+        "is required for automation endpoints")
 
 
 def _get_current_user(service, headers):
@@ -531,9 +582,10 @@ def _finish_google_callback(svc, service, code: str, state: str) -> tuple[int, d
     # the SPA a fresh session. No Gmail credentials are stored here.
     user = svc.get_user_by_email(email) or svc.create_user(
         email, info.get("name"))
-    session = svc.create_session(user["user_id"])
-    return 200, success_body({
-        "redirect": f"/?oauth=connected&auth={session['session_token']}"})
+    # The session is minted when the SPA redeems the code, never here, and the
+    # session token never enters the URL: hand back a single-use code.
+    code = issue_auth_handoff(service, user["user_id"])
+    return 200, success_body({"redirect": f"/?oauth=connected&oauth_code={code}"})
 
 
 def _operator_token_ok(headers) -> bool:
@@ -604,6 +656,8 @@ def dispatch(service, method: str, path: str, params: dict,
             return 404, error_body("outreach_not_found", str(exc))
         except DjNotFound as exc:
             return 404, error_body("dj_not_found", str(exc))
+        except IndustryTargetNotFound as exc:
+            return 404, error_body("industry_target_not_found", str(exc))
         except TrackTooLarge as exc:
             return 413, error_body("payload_too_large", str(exc))
         except TrackRejected as exc:
@@ -611,12 +665,63 @@ def dispatch(service, method: str, path: str, params: dict,
         except LookupError as exc:
             # submissions.service signals unknown stations this way
             return 404, error_body("station_not_found", str(exc))
-        except (ValueError, TypeError) as exc:
+        except ValueError as exc:
+            # Only deliberate validation errors are client faults. A TypeError is
+            # an internal fault and must surface as a 500, not be reported as a
+            # 400 that hides the defect.
             return 400, error_body("bad_request", str(exc))
     if matched_route:
         return 405, error_body("method_not_allowed",
                                "method not allowed on this route")
     return 404, error_body("route_not_found", f"no route for {path!r}")
+
+
+# One-time OAuth sign-in handoff. The Google callback never puts a session token
+# in a URL. It issues a short-lived, single-use code that the SPA redeems with a
+# POST to /api/v1/auth/handoff.
+#
+# The handoff lives in the database (oauth_handoff, schema v17 / postgres 0016),
+# not in process memory, so a code issued by one worker or replica can be
+# redeemed by any other. Only a SHA-256 hash of the code is stored, together with
+# the user id; the session is created at redemption, so no bearer token is ever
+# persisted in this table. Redemption is one atomic DELETE ... RETURNING.
+HANDOFF_TTL_SECONDS = 60
+
+
+def _handoff_stamp(moment: datetime) -> str:
+    """Fixed-width UTC timestamp, so expiry comparisons are plain string ordering."""
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")
+
+
+def _handoff_hash(code: str) -> str:
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()
+
+
+def issue_auth_handoff(service, user_id: str, now: datetime | None = None) -> str:
+    """Create a single-use handoff code for ``user_id``; returns the code once."""
+    moment = now or datetime.now(timezone.utc)
+    code = secrets.token_urlsafe(32)  # 256 bits from the OS CSPRNG
+    service.auth_purge_expired_handoffs(_handoff_stamp(moment))
+    service.auth_create_handoff({
+        "code_hash": _handoff_hash(code),
+        "user_id": user_id,
+        "created_at": _handoff_stamp(moment),
+        "expires_at": _handoff_stamp(
+            moment + timedelta(seconds=HANDOFF_TTL_SECONDS)),
+    })
+    return code
+
+
+def redeem_auth_handoff(service, code: str, now: datetime | None = None) -> str | None:
+    """Consume a handoff and mint its session; ``None`` if expired, used or unknown."""
+    if not code:
+        return None
+    moment = now or datetime.now(timezone.utc)
+    row = service.auth_consume_handoff(_handoff_hash(code), _handoff_stamp(moment))
+    if row is None:
+        return None
+    from auth.service import AuthService
+    return AuthService(service).create_session(row["user_id"])["session_token"]
 
 
 def _handle(service, method: str, match: re.Match, params: dict,
@@ -629,16 +734,18 @@ def _handle(service, method: str, match: re.Match, params: dict,
     if path.startswith("/api/v1/auth"):
         from auth.service import AuthService
         svc = AuthService(service)
-        if path == "/api/v1/auth/login" and method == "POST":
+        if path == "/api/v1/auth/handoff" and method == "POST":
             payload = _parse_json_body(body) if body else {}
-            email = str(payload.get("email") or "").strip().lower()
-            if not email:
-                raise ValueError("email required")
-            user = svc.get_user_by_email(email) or svc.create_user(email)
-            sess = svc.create_session(user["user_id"])
-            return 200, success_body({"user": {"user_id": user["user_id"], "email": user["email"], "name": user.get("name")}, "session": sess})
+            code = str(payload.get("code") or "").strip()
+            token = redeem_auth_handoff(service, code)
+            if not token:
+                return 401, error_body(
+                    "handoff_invalid",
+                    "sign-in handoff expired or was already used")
+            return 200, success_body({"session": {"session_token": token}})
         if path == "/api/v1/auth/logout" and method == "POST":
-            auth = headers.get("authorization") or headers.get("Authorization") or ""
+            hdrs = headers or {}
+            auth = hdrs.get("authorization") or hdrs.get("Authorization") or ""
             if isinstance(auth, str) and auth.startswith("Bearer "):
                 svc.revoke_session(auth[7:].strip())
             return 200, success_body({"ok": True})
@@ -791,27 +898,27 @@ def _handle(service, method: str, match: re.Match, params: dict,
         limit = _int_param(params, "limit", DEFAULT_LIMIT, 1, MAX_LIMIT)
         offset = _int_param(params, "offset", 0, 0, None)
         status = _first(params, "status")
-        if status is None:
-            rows, total, dev_excluded, quarantined_excluded = \
-                service.list_stations(
-                    limit=limit, offset=offset, q=_first(params, "q"),
-                    status=None, genre=_first(params, "genre"),
-                    format_filter=_first(params, "format"),
-                    country=_first(params, "country"),
-                    min_confidence=_min_confidence(params),
-                    exclude_dev=True, exclude_quarantined=True)
-        else:
-            # A status filter is a refinement of the SAME normal listing; it
-            # must never re-admit dev fixtures or quarantined (rejected /
-            # needs_review) rows that the unfiltered listing hides.
-            rows, total, dev_excluded, quarantined_excluded = \
-                service.list_stations(
-                    limit=limit, offset=offset, q=_first(params, "q"),
-                    status=status, genre=_first(params, "genre"),
-                    format_filter=_first(params, "format"),
-                    country=_first(params, "country"),
-                    min_confidence=_min_confidence(params),
-                    exclude_dev=True, exclude_quarantined=True)
+        # Qualification / review / type filters are forwarded to storage. They
+        # were previously dropped here, so the review queue was unreachable
+        # from the stdlib server.
+        filters = {
+            "station_type": _first(params, "station_type")
+            or _first(params, "category"),
+            "qualification_status": _first(params, "qualification_status"),
+            "review_status": _first(params, "review_status"),
+        }
+        # A status filter is a refinement of the SAME normal listing; it must
+        # never re-admit dev fixtures or quarantined rows. Explicit
+        # review/qualification filters are handled inside storage.
+        rows, total, dev_excluded, quarantined_excluded = \
+            service.list_stations(
+                limit=limit, offset=offset, q=_first(params, "q"),
+                status=status, genre=_first(params, "genre"),
+                format_filter=_first(params, "format"),
+                country=_first(params, "country"),
+                min_confidence=_min_confidence(params),
+                exclude_dev=True, exclude_quarantined=True,
+                **{k: v for k, v in filters.items() if v})
         return 200, success_body({
             "stations": [station_summary(r) for r in rows],
             "total": total, "limit": limit, "offset": offset,
@@ -820,6 +927,10 @@ def _handle(service, method: str, match: re.Match, params: dict,
         })
 
     if path == "/api/v1/ingest":
+        # Unauthenticated intelligence writes could forge qualification and
+        # readiness verdicts. Automation-only, fail-closed.
+        if not _automation_token_ok(headers):
+            return 401, _automation_unauthorized()
         records, source = _parse_ingest_body(body)
         report = service.ingest_intelligence(records, source=source)
         return 200, success_body(report.to_dict())
@@ -1067,6 +1178,7 @@ def _handle(service, method: str, match: re.Match, params: dict,
         from discovery.djs.http_provider import (
             DiscoveryProviderNotConfigured,
         )
+        from discovery.spend import SpendCapExceeded
         payload = _parse_json_body(body)
         if discovery_scheduler is None:
             # Legacy synchronous contract (no scheduler wired, e.g. direct
@@ -1078,6 +1190,8 @@ def _handle(service, method: str, match: re.Match, params: dict,
             except DiscoveryProviderNotConfigured as exc:
                 return 503, error_body("discovery_provider_not_configured",
                                        str(exc))
+            except SpendCapExceeded as exc:
+                return 429, error_body("spend_cap_reached", str(exc))
             data = {"job_type": f"{report['organization_type']}_discovery",
                     **report}
             return 200, success_body(data)
@@ -1089,7 +1203,10 @@ def _handle(service, method: str, match: re.Match, params: dict,
         org_type, config = prepare_discovery_job(payload)  # ValueError -> 400
         run_id = "job_" + uuid.uuid4().hex[:24]
         started_at = utc_now_iso()
-        discovery_scheduler.submit(run_id, org_type, config, started_at)
+        try:
+            discovery_scheduler.submit(run_id, org_type, config, started_at)
+        except SpendCapExceeded as exc:
+            return 429, error_body("spend_cap_reached", str(exc))
         return 202, success_body({
             "run_id": run_id,
             "organization_type": org_type,
@@ -1110,11 +1227,22 @@ def _handle(service, method: str, match: re.Match, params: dict,
         run = {"job_type": f"{run['organization_type']}_discovery", **run}
         return 200, success_body(run)
 
+    # -- Discovery data audit (read-only) --------------------------------------
+    if path == "/api/v1/discovery/audit":
+        if not _automation_token_ok(headers):
+            return 401, _automation_unauthorized()
+        from discovery.audit import build_discovery_audit
+        return 200, success_body(build_discovery_audit(service))
+
     # -- Phase 4c: independent public-web DJ discovery -------------------------
     if path == "/api/v1/djs/discover":
         if method != "POST":
             return 405, error_body("method_not_allowed",
                                    "discover requires POST")
+        # Spends SerpAPI credits and performs outbound fetches: automation-only
+        # and checked BEFORE any provider is selected or payload is read.
+        if not _automation_token_ok(headers):
+            return 401, _automation_unauthorized()
         try:
             from discovery.djs.selector import select_djs_discovery_provider
             from discovery.djs.pipeline import DjsDiscoveryEngine
@@ -1131,17 +1259,42 @@ def _handle(service, method: str, match: re.Match, params: dict,
                 "DJS_SEARCH_BASE_URL / DJS_SEARCH_API_KEY (see .env.example)")
         payload = _parse_json_body(body)
         request = DiscoveryRequest.from_dict(payload)
+        # Paid search: reserve the daily/per-run budget before the first request
+        # and record the call in the ledger (see discovery.spend).
+        from discovery.djs.jobs import begin_sync_discover, finish_sync_discover
+        from discovery.spend import SpendCapExceeded
+        try:
+            run = begin_sync_discover(service, provider, request)
+        except SpendCapExceeded as exc:
+            return 429, error_body("spend_cap_reached", str(exc))
         engine = DjsDiscoveryEngine(provider, fetcher=discover_fetcher)
-        result = engine.run(request)
+        try:
+            result = engine.run(request)
+        except Exception as exc:
+            finish_sync_discover(service, run, provider, status="failed",
+                                 error=f"{type(exc).__name__}: {exc}")
+            raise
         if result.failures:
+            finish_sync_discover(
+                service, run, provider, status="completed_with_failures",
+                candidates=len(result.records), failures=len(result.failures))
             return 502, error_body("dj_discovery_provider_error",
                                    "; ".join(str(f.message) for f in result.failures))
         report = dj_service.ingest_dj_discovery(service, result.records)
+        finish_sync_discover(
+            service, run, provider, status="completed",
+            candidates=len(result.records),
+            ingested=int(report["created"]) + int(report["merged"]),
+            duplicates=int(report["duplicates_removed"]) + int(report["merged"]),
+            failures=len(report["failures"]))
         return 200, success_body(report)
 
     # -- Phase 4: DJ intelligence ---------------------------------------------
     if path == "/api/v1/djs":
         if method == "POST":
+            # Creating DJ records is a data write: automation-only.
+            if not _automation_token_ok(headers):
+                return 401, _automation_unauthorized()
             dj_payload = _parse_json_body(body)
             dj = dj_service.create_dj(service, payload=dj_payload)
             return 201, success_body(
@@ -1162,6 +1315,10 @@ def _handle(service, method: str, match: re.Match, params: dict,
             dj_type=_first(params, "dj_type"),
             platform=_first(params, "platform"),
             has_contact=_opt_bool(params, "has_contact"),
+            affiliation=_first(params, "affiliation"),
+            verification_status=_first(params, "verification_status"),
+            review_status=_first(params, "review_status"),
+            source=_first(params, "source"),
             sort=sort, order=order, exclude_dev=True,
             exclude_rejected=True)
         return 200, success_body({
@@ -1173,6 +1330,10 @@ def _handle(service, method: str, match: re.Match, params: dict,
 
     if path.startswith("/api/v1/djs/"):
         dj_id = match.group("dj_id")
+        if method == "DELETE":
+            # Removing a shared DJ record is an operator action: a signed-in
+            # session is required before the record is even looked up.
+            _require_session(service, headers)
         detail = dj_service.dj_detail(service, dj_id)
         if detail is None:
             raise DjNotFound(f"unknown dj {dj_id!r}")
@@ -1181,8 +1342,57 @@ def _handle(service, method: str, match: re.Match, params: dict,
             return 200, success_body({"dj_id": dj_id})
         return 200, success_body(detail)
 
+    # -- US music-industry targets --------------------------------------------
+    if path == "/api/v1/industry-targets":
+        limit = _int_param(params, "limit", DEFAULT_LIMIT, 1, MAX_LIMIT)
+        offset = _int_param(params, "offset", 0, 0, None)
+        rows, total = service.list_industry_targets(
+            category=_first(params, "category"),
+            country=_first(params, "country"),
+            limit=limit, offset=offset)
+        targets = []
+        for row in rows:
+            item = dict(row)
+            channels = service.get_industry_target_channels(row["target_id"])
+            item["channels"] = channels
+            item["channel_count"] = len(channels)
+            targets.append(item)
+        return 200, success_body({
+            "industry_targets": targets,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        })
+
+    if path.startswith("/api/v1/industry-targets/"):
+        target_id = match.group("target_id")
+        if method == "DELETE":
+            _require_session(service, headers)
+        rows, _total = service.list_industry_targets(limit=MAX_LIMIT, offset=0)
+        target = next((row for row in rows
+                       if row["target_id"] == target_id), None)
+        if target is None:
+            raise IndustryTargetNotFound(f"unknown industry target {target_id!r}")
+        channels = service.get_industry_target_channels(target_id)
+        if path.endswith("/channels"):
+            return 200, success_body({
+                "target_id": target_id,
+                "channels": channels,
+                "total": len(channels),
+            })
+        if method == "DELETE":
+            service.delete_industry_target(target_id)
+            return 200, success_body({"target_id": target_id})
+        item = dict(target)
+        item["channels"] = channels
+        item["channel_count"] = len(channels)
+        return 200, success_body(item)
+
     key = match.group("key")
     if path.endswith("/submission/checks"):
+        if method == "POST":
+            # Triggers outbound fetches and writes check rows: operator only.
+            _require_session(service, headers)
         require_station(key)
         if method == "POST":
             view = submission_service.run_link_checks(

@@ -216,9 +216,11 @@ class TestSendRouteFastAPI(unittest.TestCase):
         cls.addClassCleanup(cls.storage.close)
 
     def _login(self, email):
-        resp = self.client.post("/api/v1/auth/login", json={"email": email})
-        self.assertEqual(resp.status_code, 200)
-        return resp.json()["data"]["session"]["session_token"]
+        # Sign-in is Google OAuth only; the fixture mints the session directly.
+        from auth.service import AuthService
+        svc = AuthService(self.storage)
+        user = svc.get_user_by_email(email) or svc.create_user(email)
+        return svc.create_session(user["user_id"])["session_token"]
 
     def _auth(self, token):
         return {"Authorization": f"Bearer {token}"}

@@ -177,13 +177,15 @@ class AsyncDiscoveryContractTests(unittest.TestCase):
         # Keep the provider env empty for the WHOLE test (also while the
         # background worker runs), so the run must end honestly as
         # not_configured instead of attempting a live provider call.
+        # The automation gate is fail-closed, so the token stays configured
+        # (the request is authenticated); only the PROVIDER is unconfigured.
         self._env.stop()
-        self._env = mock.patch.dict(os.environ, {}, clear=True)
+        self._env = mock.patch.dict(
+            os.environ, {"MIE_AUTOMATION_TOKEN": _TOKEN}, clear=True)
         self._env.start()
         scheduler = DiscoveryJobScheduler(
             self.repo, fetcher=_StationWeb(pages=_station_pages()))
-        status, body = _post(self.repo, scheduler, _radio_payload(),
-                             headers={})
+        status, body = _post(self.repo, scheduler, _radio_payload())
         self.assertEqual(status, 202)
         run = self._poll_terminal(body["data"]["run_id"])
         self.assertEqual(run["status"], "not_configured")

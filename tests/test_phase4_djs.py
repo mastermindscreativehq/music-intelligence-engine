@@ -11,7 +11,9 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
+from auth.service import AuthService
 from backend.routes import dispatch
 from database.service import PersistenceService
 from djs.service import (
@@ -586,10 +588,23 @@ class TestDefaultTargetType(_BaseDBTest):
 # ---------------------------------------------------------------------------
 
 class TestDJDispatch(_BaseDBTest):
+    def setUp(self):
+        super().setUp()
+        # DJ creation is automation-only; DJ removal needs an operator session.
+        env = mock.patch.dict(os.environ,
+                              {"MIE_AUTOMATION_TOKEN": "phase4-automation"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.automation = {"Authorization": "Bearer phase4-automation"}
+        auth = AuthService(self.service)
+        token = auth.create_session(
+            auth.create_user("phase4-djs@example.com")["user_id"])["session_token"]
+        self.session = {"Authorization": "Bearer " + token}
 
     def test_post_create_dj(self):
         body = json.dumps(_dj_payload()).encode("utf-8")
-        status, env = dispatch(self.service, "POST", "/api/v1/djs", {}, body)
+        status, env = dispatch(self.service, "POST", "/api/v1/djs", {}, body,
+                               headers=self.automation)
         self.assertEqual(status, 201)
         self.assertTrue(env["ok"])
         self.assertIn("dj_id", env["data"])
@@ -597,7 +612,8 @@ class TestDJDispatch(_BaseDBTest):
 
     def test_post_missing_name_returns_400(self):
         body = json.dumps({"name": ""}).encode("utf-8")
-        status, env = dispatch(self.service, "POST", "/api/v1/djs", {}, body)
+        status, env = dispatch(self.service, "POST", "/api/v1/djs", {}, body,
+                               headers=self.automation)
         self.assertEqual(status, 400)
         self.assertFalse(env["ok"])
 
@@ -606,7 +622,8 @@ class TestDJDispatch(_BaseDBTest):
             channels=[{"channel": "bad",
                         "value": "x",
                         "source_url": "https://x.com"}])).encode("utf-8")
-        status, env = dispatch(self.service, "POST", "/api/v1/djs", {}, body)
+        status, env = dispatch(self.service, "POST", "/api/v1/djs", {}, body,
+                               headers=self.automation)
         self.assertEqual(status, 400)
 
     def test_post_channel_without_source_url_returns_400(self):
@@ -614,7 +631,8 @@ class TestDJDispatch(_BaseDBTest):
             channels=[{"channel": "email",
                         "value": "x@y.com",
                         "source_url": None}])).encode("utf-8")
-        status, env = dispatch(self.service, "POST", "/api/v1/djs", {}, body)
+        status, env = dispatch(self.service, "POST", "/api/v1/djs", {}, body,
+                               headers=self.automation)
         self.assertEqual(status, 400)
 
     def test_get_list_djs(self):
@@ -687,7 +705,8 @@ class TestDJDispatch(_BaseDBTest):
     def test_delete_dj(self):
         dj = create_dj(self.service, payload=_dj_payload())
         status, env = dispatch(
-            self.service, "DELETE", f"/api/v1/djs/{dj['dj_id']}", {})
+            self.service, "DELETE", f"/api/v1/djs/{dj['dj_id']}", {},
+            headers=self.session)
         self.assertEqual(status, 200)
         self.assertEqual(env["data"]["dj_id"], dj["dj_id"])
         # Confirm gone
@@ -697,7 +716,8 @@ class TestDJDispatch(_BaseDBTest):
 
     def test_delete_unknown_returns_404(self):
         status, env = dispatch(
-            self.service, "DELETE", "/api/v1/djs/dj_0000ffff", {})
+            self.service, "DELETE", "/api/v1/djs/dj_0000ffff", {},
+            headers=self.session)
         self.assertEqual(status, 404)
 
     def test_patch_not_allowed(self):
@@ -772,7 +792,8 @@ class TestDJDispatch(_BaseDBTest):
             payload=_outreach_payload(
                 identity_key=uid, target_type="dj", email="dj@x.com"),
             provider=LocalStubProvider())
-        dispatch(self.service, "DELETE", f"/api/v1/djs/{dj['dj_id']}", {})
+        dispatch(self.service, "DELETE", f"/api/v1/djs/{dj['dj_id']}", {},
+                 headers=self.session)
         _, total = outreach_service.list_outreach(self.service, limit=1000)
         self.assertEqual(total, 1)
 
@@ -782,7 +803,8 @@ class TestDJDispatch(_BaseDBTest):
                         "value": "@djdj",
                         "source_url": "https://instagram.com/djdj"}])
         body = json.dumps(payload).encode("utf-8")
-        status, env = dispatch(self.service, "POST", "/api/v1/djs", {}, body)
+        status, env = dispatch(self.service, "POST", "/api/v1/djs", {}, body,
+                               headers=self.automation)
         self.assertEqual(status, 201)
         chans = {c["channel"] for c in env["data"]["channels"]}
         self.assertEqual(chans, {"instagram"})

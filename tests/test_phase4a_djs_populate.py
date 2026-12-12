@@ -22,6 +22,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from auth.service import AuthService
 from backend.routes import dispatch
@@ -78,6 +79,13 @@ class _Base(unittest.TestCase):
                 self.auth.create_user("phase4a@example.com")[
                     "user_id"])["session_token"],
         }
+        # DJ creation is automation-only (fail-closed); DJ removal needs the
+        # operator session above. Both are supplied explicitly per request.
+        env = mock.patch.dict(os.environ,
+                              {"MIE_AUTOMATION_TOKEN": "phase4a-automation"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.automation = {"Authorization": "Bearer phase4a-automation"}
 
     def tearDown(self):
         self.service.close()
@@ -90,7 +98,8 @@ class _Base(unittest.TestCase):
 
     def _post_dj(self, payload):
         return dispatch(self.service, "POST", "/api/v1/djs", {},
-                        json.dumps(payload).encode("utf-8"))
+                        json.dumps(payload).encode("utf-8"),
+                        headers=self.automation)
 
 
 class TestDjExistsWithoutStation(_Base):
@@ -116,7 +125,7 @@ class TestDjExistsWithoutStation(_Base):
 
         status, env = dispatch(
             self.service, "DELETE",
-            f"/api/v1/djs/{detail['dj_id']}", {})
+            f"/api/v1/djs/{detail['dj_id']}", {}, headers=self.headers)
         self.assertEqual(status, 200)
         self.assertEqual(self._dj_total(), 0)
 

@@ -171,8 +171,10 @@ class TestReleaseOwnership(unittest.TestCase):
         self._tmp.cleanup()
 
     def _login(self, email):
-        response = self.client.post("/api/v1/auth/login", json={"email": email})
-        return response.json()["data"]["session"]["session_token"]
+        # Sign-in is Google OAuth only; the fixture mints the session directly.
+        svc = AuthService(self.storage)
+        user = svc.get_user_by_email(email) or svc.create_user(email)
+        return svc.create_session(user["user_id"])["session_token"]
 
     def test_owner_release_cannot_be_edited_by_another_user(self):
         owner_token = self._login("owner@example.com")

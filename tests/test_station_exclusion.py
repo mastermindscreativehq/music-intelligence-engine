@@ -17,6 +17,7 @@ All data lives in temp SQLite files; no network, no production database.
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -766,6 +767,77 @@ class ApplyScriptTests(_ScriptBase):
         self.assertNotIn("exclusion", self._meta(key))
 
 
+# Provenance pin for the operator audit report that produced the 46 exclusion
+# decisions (decision_source "requalify-full-v2.json" in the stored markers).
+# The report is never copied into the repository. When it is present, it is
+# used only after its SHA-256 matches this pin. None means "not pinned yet":
+# a present but unpinned report is refused, never trusted.
+REQUALIFY_REPORT_NAME = "requalify-full-v2.json"
+REQUALIFY_REPORT_PATH = Path(__file__).resolve().parents[1] / REQUALIFY_REPORT_NAME
+REQUALIFY_REPORT_SHA256: str | None = None
+
+
+def _verified_report_path(path=REQUALIFY_REPORT_PATH,
+                          expected_sha256=None) -> str | None:
+    """Return the report path if it is absent (None) or verified (path).
+
+    Raises AssertionError when the report is present but unpinned or its hash
+    does not match. Both are refusals, not skips.
+    """
+    if expected_sha256 is None:
+        expected_sha256 = REQUALIFY_REPORT_SHA256
+    if not Path(path).exists():
+        return None
+    if not expected_sha256:
+        raise AssertionError(
+            f"{Path(path).name} is present but its SHA-256 is not pinned; "
+            "refusing to use an unverified audit report")
+    digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    if digest != expected_sha256.strip().lower():
+        raise AssertionError(
+            f"{Path(path).name} SHA-256 mismatch (expected the pinned value); "
+            "refusing to use it")
+    return str(path)
+
+
+class ReportPinTests(unittest.TestCase):
+    """The provenance check itself, exercised on temporary files."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self._tmp.cleanup)
+        self.report = Path(self._tmp.name) / "report.json"
+        self.body = b'{"records": []}'
+        self.report.write_bytes(self.body)
+        self.good = hashlib.sha256(self.body).hexdigest()
+
+    def test_absent_report_returns_none_so_tests_skip(self):
+        missing = Path(self._tmp.name) / "absent.json"
+        self.assertIsNone(_verified_report_path(missing, self.good))
+
+    def test_matching_pin_is_accepted(self):
+        self.assertEqual(_verified_report_path(self.report, self.good),
+                         str(self.report))
+
+    def test_pin_comparison_is_case_insensitive(self):
+        self.assertEqual(
+            _verified_report_path(self.report, self.good.upper()),
+            str(self.report))
+
+    def test_mismatched_pin_is_refused(self):
+        with self.assertRaises(AssertionError):
+            _verified_report_path(self.report, "0" * 64)
+
+    def test_unpinned_present_report_is_refused(self):
+        with self.assertRaises(AssertionError):
+            _verified_report_path(self.report, None)
+
+    def test_module_pin_is_unset_until_provenance_is_established(self):
+        # Documents the current state. Set the constant only from a hash
+        # computed on the original file.
+        self.assertIsNone(REQUALIFY_REPORT_SHA256)
+
+
 class AuditedAllowlistTests(unittest.TestCase):
     """The shipped allowlist must stay exactly the reviewed 46."""
 
@@ -781,22 +853,20 @@ class AuditedAllowlistTests(unittest.TestCase):
                              f"{domain} is a dev fixture, not a real host")
 
     def test_allowlist_matches_the_audited_report_when_present(self):
-        report_path = Path(__file__).resolve().parents[1] / \
-            "requalify-full-v2.json"
-        if not report_path.exists():
+        report_path = _verified_report_path()
+        if report_path is None:
             self.skipTest("audited report not present in this checkout")
-        report = excl.load_report(str(report_path))
+        report = excl.load_report(report_path)
         index = excl.report_index(report)
         for domain in excl.AUDITED_DOMAINS:
             self.assertIn(domain, index, f"{domain} missing from report")
             excl.check_report_record(domain, index[domain])
 
     def test_every_network_unverified_record_is_outside_the_allowlist(self):
-        report_path = Path(__file__).resolve().parents[1] / \
-            "requalify-full-v2.json"
-        if not report_path.exists():
+        report_path = _verified_report_path()
+        if report_path is None:
             self.skipTest("audited report not present in this checkout")
-        report = excl.load_report(str(report_path))
+        report = excl.load_report(report_path)
         unreachable = {
             r["domain"] for r in report["records"]
             if r.get("determinism") == "network_required"}

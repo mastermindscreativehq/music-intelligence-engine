@@ -169,17 +169,22 @@ function submissionSection(detail) {
 function releaseSelector() {
   const select = el("select", { name: "release", id: "dj-release" });
   select.append(el("option", { value: "" }, "no music attached"));
+  if (!api.isLoggedIn()) {
+    select.append(el("option", { value: "", disabled: true },
+      "(Sign in to attach a release from My music)"));
+    return select;
+  }
   api.tracks({ status: "ready", limit: 200 })
     .then((data) => {
       const list = data.tracks || [];
       if (list.length === 0) {
         select.append(el("option", { value: "", disabled: true },
-          "(My music is empty — upload an MP3 first)"));
+          "(My music is empty — add a release first)"));
         return;
       }
       for (const track of list) {
         const option = el("option", { value: track.track_id },
-          track.original_filename || track.track_id);
+          track.title || track.original_filename || track.track_id);
         select.append(option);
       }
     })
@@ -348,7 +353,10 @@ function outreachSection(detail, basket, onStagedChange) {
       add,
       composeNow,
       start,
-      remove,
+      // Removing a DJ needs a signed-in operator (server-enforced). Hide the
+      // control for signed-out visitors instead of offering a button that
+      // can only fail.
+      api.isLoggedIn() ? remove : null,
       el("a", { class: "linkish", href: outreachHref },
         "View prepared records →")),
     status);

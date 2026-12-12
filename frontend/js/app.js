@@ -10,6 +10,7 @@ import { renderAccountArea } from "./views/account.js";
 import { renderDashboardView } from "./views/dashboard.js";
 import { renderDJProfileView } from "./views/djProfile.js";
 import { renderDJsView } from "./views/djs.js";
+import { renderIndustryTargetsView } from "./views/industryTargets.js";
 import { renderListView } from "./views/list.js";
 import { renderOpportunitiesView } from "./views/opportunities.js";
 import { renderOutreachView } from "./views/outreach.js";
@@ -45,23 +46,32 @@ function renderHeader(items) {
 
 basket.subscribe(renderHeader);
 
-// Adopt the session from a returning Google OAuth redirect (the callback
-// lands on "/?oauth=connected[&auth=<token>]" on success, or
-// "/?oauth=error&reason=<code>" on a cancelled/failed hop). This stores the
-// token and strips the OAuth params from the address bar before the router
-// reads the hash; a successful sign-in then lands on the dashboard, while a
-// failure renders a clear message in the header instead of a stuck screen.
+// Finish a returning Google OAuth redirect. The callback lands on
+// "/?oauth=connected&oauth_code=<code>" (success) or "/?oauth=error&reason=<code>"
+// (cancelled/failed). The OAuth parameters are stripped from the address bar
+// first; the one-time code is then exchanged for the session with a POST, so
+// the session token never appears in a URL. A successful sign-in lands on the
+// dashboard; a failure renders a clear message instead of a stuck screen.
 const oauthResult = api.adoptAuthFromUrl();
-if (oauthResult.adopted && !window.location.hash) {
-  window.location.hash = dashboardHref;
-}
 const oauthNotice = oauthResult.oauth === "error"
   ? oauthErrorMessage(oauthResult.reason)
   : "";
 
-// The header account area is always live: it reflects the session just
-// adopted from an OAuth return (or the absence of one) via /auth/me.
+// The header account area is always live: it reflects the session (or the
+// absence of one) via /auth/me.
 renderAccountArea(accountArea, { notice: oauthNotice });
+
+if (oauthResult.handoffCode) {
+  api.redeemAuthHandoff(oauthResult.handoffCode).then((adopted) => {
+    if (adopted && !window.location.hash) {
+      window.location.hash = dashboardHref;
+    }
+    renderAccountArea(accountArea, {
+      notice: adopted ? "" : oauthErrorMessage("oauth_state_invalid"),
+    });
+    syncChrome();
+  });
+}
 
 // Keep the personal-workspace chrome in step with the session. Account actions
 // (sign out, disconnect) announce "mie:auth-changed"; a hashchange also
@@ -105,6 +115,10 @@ startRouter(viewRoot, {
   djs(root) {
     teardownStationView();
     renderDJsView(root);
+  },
+  industryTargets(root) {
+    teardownStationView();
+    renderIndustryTargetsView(root);
   },
   dj(root, djId) {
     renderDJProfileView(root, djId, basket);

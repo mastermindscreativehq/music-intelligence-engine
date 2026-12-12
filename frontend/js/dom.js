@@ -14,6 +14,11 @@ export function el(tag, attrs = {}, ...children) {
       node.className = value;
     } else if (name === "dataset") {
       Object.assign(node.dataset, value);
+    } else if (name === "style") {
+      // Assign through the CSSOM. A style *attribute* set via setAttribute is
+      // blocked by the style-src 'self' CSP (no unsafe-inline), which silently
+      // dropped inline styles such as the collapsed "more contacts" panel.
+      node.style.cssText = String(value);
     } else if (name.startsWith("on") && typeof value === "function") {
       node.addEventListener(name.slice(2).toLowerCase(), value);
     } else if (value === true) {

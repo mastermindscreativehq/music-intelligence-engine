@@ -227,20 +227,16 @@ def list_djs(repository, *, limit: int = 50, offset: int = 0,
     (``verdict == 'rejected'``) are hidden from the normal listing too �?"
     rejected once, they stay hidden forever.
     """
-    try:
-        return repository.list_djs(
-            limit=limit, offset=offset, q=q, genre=genre, country=country,
-            location=location, station=station, dj_type=dj_type,
-            platform=platform, has_contact=has_contact, sort=sort, order=order,
-            exclude_dev=exclude_dev, exclude_rejected=exclude_rejected,
-            affiliation=affiliation, verification_status=verification_status,
-            review_status=review_status, source=source)
-    except TypeError:
-        return repository.list_djs(
-            limit=limit, offset=offset, q=q, genre=genre, country=country,
-            location=location, station=station, dj_type=dj_type,
-            platform=platform, has_contact=has_contact, sort=sort, order=order,
-            exclude_dev=exclude_dev, exclude_rejected=exclude_rejected)
+    # Every filter is always forwarded. (An earlier TypeError fallback retried
+    # WITHOUT the affiliation/verification/review/source filters, silently
+    # returning unfiltered DJs; a real TypeError must surface instead.)
+    return repository.list_djs(
+        limit=limit, offset=offset, q=q, genre=genre, country=country,
+        location=location, station=station, dj_type=dj_type,
+        platform=platform, has_contact=has_contact, sort=sort, order=order,
+        exclude_dev=exclude_dev, exclude_rejected=exclude_rejected,
+        affiliation=affiliation, verification_status=verification_status,
+        review_status=review_status, source=source)
 
 
 def ingest_dj_discovery(repository, records: list[dict], *,

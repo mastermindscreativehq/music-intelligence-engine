@@ -70,6 +70,7 @@ from crawler.http import DEFAULT_USER_AGENT, StdlibHttpFetcher, utc_now_iso
 from crawler.page_finder import select_priority_pages
 from crawler.pages import parse_html
 from crawler.urls import InvalidUrlError, normalize_url
+from submissions.links import assert_public_url
 
 from discovery.radio.pipeline import EngineConfig, clean_title
 from discovery.radio.qualify import (
@@ -1210,7 +1211,9 @@ def main(argv: list[str] | None = None) -> int:
             timeout_seconds=fetch_timeout,
             rate_limit_seconds=1.0,
             respect_robots=True,
-            user_agent=DEFAULT_USER_AGENT)
+            user_agent=DEFAULT_USER_AGENT,
+            # Stored station URLs are untrusted; same guard as DJ discovery.
+            url_guard=assert_public_url)
         mode = "live fetch (read-only; still no writes)"
 
     total = len(stations)

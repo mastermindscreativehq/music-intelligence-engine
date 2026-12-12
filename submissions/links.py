@@ -80,6 +80,10 @@ def assert_public_url(url, resolve=None):
 
     Blocks loopback, private, link-local, reserved, multicast, unspecified,
     and carrier-grade NAT (100.64/10) ranges for both IP versions.
+
+    On success returns the tuple of verified addresses. Callers that connect
+    should pin the connection to exactly these addresses so a second DNS
+    answer (DNS rebinding) cannot redirect the connection elsewhere.
     """
     host = (urlsplit(url).hostname or "").strip().strip("[]").lower()
     if not host:
@@ -89,6 +93,9 @@ def assert_public_url(url, resolve=None):
     except OSError as exc:
         raise SsrfBlocked(f"DNS resolution failed for {host!r}: {exc}") \
             from None
+    if not addresses:
+        raise SsrfBlocked(f"{host!r} resolved to no addresses")
+    verified = []
     for address_text in addresses:
         address = ipaddress.ip_address(address_text.split("%")[0])
         cgnat = (address.version == 4
@@ -99,3 +106,5 @@ def assert_public_url(url, resolve=None):
             raise SsrfBlocked(
                 f"{host!r} resolves to a non-public address "
                 f"({address}); refusing to contact it")
+        verified.append(str(address))
+    return tuple(dict.fromkeys(verified))

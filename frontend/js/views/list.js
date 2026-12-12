@@ -57,7 +57,7 @@ function filterForm(current, onApply) {
     "select", { name: "limit" },
     LIMIT_CHOICES.map((value) =>
       el("option", { value, selected: Number(current.limit || 50) === value },
-        ${value} / page)),
+        `${value} / page`)),
   );
 
   const form = el(
@@ -87,7 +87,13 @@ function filterForm(current, onApply) {
     el("button", { class: "primary", type: "submit" }, "Search"),
     el("button", {
       class: "subtle", type: "button",
-      onClick: () => onApply({}),
+      onClick: () => {
+        for (const input of form.querySelectorAll("input")) input.value = "";
+        for (const select of form.querySelectorAll("select")) {
+          select.value = select.name === "limit" ? "50" : "";
+        }
+        onApply({});
+      },
     }, "Reset"),
   );
   return form;

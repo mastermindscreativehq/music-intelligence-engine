@@ -77,7 +77,13 @@ function filterForm(current, onApply) {
     el("button", { class: "primary", type: "submit" }, "Search"),
     el("button", {
       class: "subtle", type: "button",
-      onClick: () => onApply({}),
+      onClick: () => {
+        for (const input of form.querySelectorAll("input")) input.value = "";
+        for (const select of form.querySelectorAll("select")) {
+          select.value = select.name === "limit" ? "50" : "";
+        }
+        onApply({});
+      },
     }, "Reset"),
   );
   return form;
@@ -186,8 +192,8 @@ export function renderDJsView(root) {
       "with a release from My music."),
     filterForm(state, (applied) => {
       state = { ...state, offset: 0 };
-      for (const key of ["q", "genre", "country", "location", "station"]) {
-        if (applied[key]) state[key] = applied[key];
+      for (const key of ["q", "genre", "country", "location", "dj_type", "platform", "station", "has_contact"]) {
+        if (applied[key] && applied[key] !== "") state[key] = applied[key];
         else delete state[key];
       }
       if (applied.limit) state.limit = Number(applied.limit);

@@ -14,7 +14,7 @@
 
 import { api, ApiError } from "../api.js";
 import { el } from "../dom.js";
-import { outreachHistoryHref, stationHref, stationsHref } from "../router.js";
+import { djHref, outreachHistoryHref, stationHref, stationsHref } from "../router.js";
 import { openOutreachModal } from "./outreachModal.js";
 import {
   attemptRow,
@@ -80,10 +80,12 @@ function recordCard(record, reload) {
   const recipient = record.recipient || {};
   const details = detailToggle(() => api.getOutreach(record.outreach_id));
 
+  const isDj = recipient.target_type === "dj" || String(recipient.identity_key || "").startsWith("dj:");
+  const djId = String(recipient.identity_key || "").replace(/^dj:/, "");
   const openStation = el("a", {
     class: "linkish",
-    href: stationHref(recipient.identity_key || ""),
-  }, "Open station");
+    href: isDj ? djHref(djId) : stationHref(recipient.identity_key || ""),
+  }, isDj ? "Open DJ" : "Open station");
 
   let primaryAction;
   const email = String(recipient.email || "").trim();

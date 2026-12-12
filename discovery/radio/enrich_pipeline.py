@@ -24,6 +24,7 @@ from crawler.http import StdlibHttpFetcher
 from crawler.page_finder import score_link, select_priority_pages
 from crawler.pages import ParsedPage, parse_html
 from crawler.urls import canonical_domain, normalize_url
+from submissions.links import assert_public_url
 
 from discovery.events import (
     EVENT_ENRICHMENT_COMPLETED,
@@ -231,6 +232,8 @@ class EnrichmentEngine:
                 rate_limit_seconds=cfg.rate_limit_seconds,
                 respect_robots=cfg.respect_robots,
                 user_agent=cfg.user_agent,
+                # Station URLs are untrusted; same guard as DJ discovery.
+                url_guard=assert_public_url,
             )
             self._owns_fetcher = True
 

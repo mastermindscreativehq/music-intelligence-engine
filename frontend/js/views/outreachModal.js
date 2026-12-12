@@ -718,6 +718,7 @@ export function openOutreachModal(context) {
         contact_uid: String(recipient.contact_uid || ""),
         identity_key: String(recipient.identity_key || ""),
         target_type: String(recipient.target_type || "station"),
+        ...(recipient.target_id ? { target_id: recipient.target_id } : {}),
         name: recipient.name || null,
         role: recipient.role || null,
         organization: stationName || null,

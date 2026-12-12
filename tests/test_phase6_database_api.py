@@ -16,6 +16,7 @@ import re
 import tempfile
 import unittest
 import uuid
+from unittest import mock
 
 os.environ.setdefault("MIE_TEST_MARKER", "1")
 
@@ -561,8 +562,15 @@ class TestFastAPIApp(unittest.TestCase):
         storage.ingest_intelligence([record, real], source="api")
         cls.key = normalize_intelligence_record(record)[1]
         cls.real_key = normalize_intelligence_record(real)[1]
-        cls.client = TestClient(create_app(storage),
-                                raise_server_exceptions=False)
+        # Ingestion is automation-only (fail-closed). The client carries the
+        # automation credential for every request in this class.
+        env = mock.patch.dict(os.environ,
+                              {"MIE_AUTOMATION_TOKEN": "phase6-automation"})
+        env.start()
+        cls.addClassCleanup(env.stop)
+        cls.client = TestClient(
+            create_app(storage), raise_server_exceptions=False,
+            headers={"Authorization": "Bearer phase6-automation"})
         cls.storage = storage
         # LIFO: the DB connection closes before the temp dir is removed.
         cls.addClassCleanup(cls._tmp.cleanup)

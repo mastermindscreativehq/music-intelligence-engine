@@ -37,9 +37,14 @@ class IntelligenceRepository(Protocol):
                       genre: str | None = ...,
                       format_filter: str | None = ...,
                       country: str | None = ...,
-                      min_confidence: float | None = ...,
-                      exclude_quarantined: bool = ...,
-                      ) -> tuple[list[dict], int] | tuple[list[dict], int, int] \
+                       min_confidence: float | None = ...,
+                       exclude_dev: bool = ...,
+                       exclude_quarantined: bool = ...,
+                       station_type: str | None = ...,
+                       category: str | None = ...,
+                       qualification_status: str | None = ...,
+                       review_status: str | None = ...,
+                       ) -> tuple[list[dict], int] | tuple[list[dict], int, int] \
                             | tuple[list[dict], int, int, int]:
         """Filtered listing; returns (rows, total[, dev_excluded]).
         When ``exclude_quarantined`` is set, stations whose post-fetch hard
@@ -102,7 +107,8 @@ class IntelligenceRepository(Protocol):
         """
         ...
 
-    def get_track(self, track_id: str) -> dict | None: ...
+    def get_track(self, track_id: str,
+                  owner_user_id: str | None = ...) -> dict | None: ...
     def delete_track(self, track_id: str) -> str | None:
         """Delete one stored asset record; returns the deleted id or None.
 
@@ -111,7 +117,8 @@ class IntelligenceRepository(Protocol):
         """
         ...
     def list_tracks(self, limit: int = ..., offset: int = ...,
-                    status: str | None = ...) -> tuple[list[dict], int]:
+                    status: str | None = ...,
+                    owner_user_id: str | None = ...) -> tuple[list[dict], int]:
         """Listing; returns (rows, total), newest first."""
         ...
 
@@ -187,8 +194,12 @@ class IntelligenceRepository(Protocol):
                  has_contact: bool | None = ...,
                  sort: str | None = ...,
                  order: str | None = ...,
-                 exclude_dev: bool = ...,
-                 exclude_rejected: bool = ...) \
+                  affiliation: str | None = ...,
+                  verification_status: str | None = ...,
+                  review_status: str | None = ...,
+                  source: str | None = ...,
+                  exclude_dev: bool = ...,
+                  exclude_rejected: bool = ...) \
             -> tuple[list[dict], int, int, int]:
         """Filtered DJ listing; returns (rows, total), default order by name.
 

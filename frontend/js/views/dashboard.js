@@ -194,9 +194,9 @@ export function renderDashboardView(root) {
               statusChip(r.status),
               el("span", {}, (r.recipient && r.recipient.organization)
                 || (r.recipient && r.recipient.name) || r.outreach_id),
-              r.track && r.track.original_filename
+              r.track && (r.track.title || r.track.original_filename)
                 ? el("span", { class: "dim" },
-                  `· ${r.track.original_filename}`) : null,
+                  `· ${r.track.title || r.track.original_filename}`) : null,
               el("span", { class: "dim" },
                 `updated ${new Date(r.updated_at || r.created_at).toLocaleString()}`))))
         : el("p", { class: "dim" }, "No outreach records yet."));
@@ -219,7 +219,7 @@ export function renderDashboardView(root) {
     }
     if (trackTotal === 0 || trackTotal === null) {
       alerts.push(alertLine(
-        "No releases in My music yet — upload an MP3 to attach to outreach.",
+        "No releases in My music yet — add a release to attach to outreach.",
         tracksHref, "My music →"));
     }
     slots.get("alerts").replaceChildren(

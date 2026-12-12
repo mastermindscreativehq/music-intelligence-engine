@@ -13,12 +13,14 @@ line, or a stored ``config``.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from discovery.djs.http_provider import DiscoveryProviderNotConfigured
 from discovery.djs.pipeline import DjsDiscoveryEngine
 from discovery.djs.selector import select_djs_discovery_provider
 from discovery.models import DiscoveryRequest
+from discovery.spend import requests_issued
 
 from djs.service import ingest_dj_discovery
 
@@ -34,14 +36,60 @@ def _provider_label(provider: Any) -> str:
     return cls or "unknown"
 
 
-def run_dj_discovery_job(repository, config: dict, *, fetcher: Any = None) -> dict:
+@dataclass
+class SyncDiscoverRun:
+    """Ledger handle for one synchronous discover call (see begin/finish)."""
+
+    run_id: str
+    started_at: str
+    budget: int
+    config: dict
+
+
+def begin_sync_discover(repository, provider, request) -> SyncDiscoverRun:
+    """Reserve search budget and record the call as running, before any search.
+
+    Raises :class:`discovery.spend.SpendCapExceeded` (no provider call made)
+    when today's budget is spent. The provider is capped to the reservation.
+    """
+    from discovery import spend
+    from discovery.models import utc_now_iso
+    started = utc_now_iso()
+    config = request.to_dict()
+    with spend.LEDGER_LOCK:
+        budget = spend.reserve_budget(repository)
+        run_id = spend.open_sync_run(repository, budget, config, started)
+    provider.request_budget = budget
+    return SyncDiscoverRun(run_id=run_id, started_at=started,
+                           budget=budget, config=config)
+
+
+def finish_sync_discover(repository, run: SyncDiscoverRun, provider, *,
+                         status: str, error: str | None = None,
+                         candidates: int = 0, ingested: int = 0,
+                         duplicates: int = 0, failures: int = 0) -> None:
+    """Replace the reservation with the requests actually issued."""
+    from discovery import spend
+    from discovery.models import utc_now_iso
+    repository.record_discovery_job(spend.sync_report(
+        run_id=run.run_id, started_at=run.started_at, config=run.config,
+        status=status, provider=spend.provider_label(provider),
+        queries_run=spend.requests_issued(provider, default=run.budget),
+        completed_at=utc_now_iso(), error=error, candidates=candidates,
+        ingested=ingested, duplicates=duplicates, failures=failures))
+
+
+def run_dj_discovery_job(repository, config: dict, *, fetcher: Any = None,
+                         request_budget: int | None = None) -> dict:
     """Execute one DJ discovery job; returns the run counters.
 
     ``config`` holds ONLY the shared ``DiscoveryRequest`` fields (the
     dispatcher strips the ``organization_type``/``patterns`` envelope). When
     no live provider is configured the honest
     :class:`DiscoveryProviderNotConfigured` is raised — nothing is ever
-    fabricated and nothing is ingested.
+    fabricated and nothing is ingested. ``request_budget`` caps the search
+    requests this run may issue (retries included); ``queries_run`` reports
+    the requests actually issued.
     """
     provider = select_djs_discovery_provider(fetcher=fetcher)
     if not provider.configured:
@@ -49,6 +97,8 @@ def run_dj_discovery_job(repository, config: dict, *, fetcher: Any = None) -> di
             "DJ discovery provider is not configured: set SERPAPI_API_KEY "
             "(or DJS_SEARCH_BASE_URL / DJS_SEARCH_API_KEY) in .env — see "
             ".env.example")
+    if request_budget is not None:
+        provider.request_budget = request_budget
 
     request = DiscoveryRequest.from_dict(config)
     engine = DjsDiscoveryEngine(provider, fetcher=fetcher)
@@ -56,7 +106,7 @@ def run_dj_discovery_job(repository, config: dict, *, fetcher: Any = None) -> di
     ingest = ingest_dj_discovery(repository, result.records)
     return {
         "provider": _provider_label(provider),
-        "queries_run": len(result.queries),
+        "queries_run": requests_issued(provider, default=len(result.queries)),
         "candidates_found": len(result.records),
         "records_ingested": ingest["created"] + ingest["merged"],
         "duplicates": ingest["duplicates_removed"] + ingest["merged"],

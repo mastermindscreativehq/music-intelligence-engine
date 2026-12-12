@@ -56,8 +56,8 @@ class TestFrontendOriginHelpers(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("MIE_FRONTEND_ORIGIN", None)
             self.assertEqual(
-                routes.absolute_redirect("/?oauth=connected&auth=t"),
-                "/?oauth=connected&auth=t")
+                routes.absolute_redirect("/?oauth=connected&oauth_code=code"),
+                "/?oauth=connected&oauth_code=code")
 
     def test_absolute_redirect_uses_fallback_when_unset(self):
         # The API-only app passes a fallback console origin so a missing
@@ -65,9 +65,9 @@ class TestFrontendOriginHelpers(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("MIE_FRONTEND_ORIGIN", None)
             self.assertEqual(
-                routes.absolute_redirect("/?oauth=connected&auth=t",
+                routes.absolute_redirect("/?oauth=connected&oauth_code=code",
                                          fallback_origin=PROD_ORIGIN),
-                PROD_ORIGIN + "/?oauth=connected&auth=t")
+                PROD_ORIGIN + "/?oauth=connected&oauth_code=code")
 
     def test_absolute_redirect_configured_origin_wins_over_fallback(self):
         with mock.patch.dict(
@@ -82,8 +82,8 @@ class TestFrontendOriginHelpers(unittest.TestCase):
                 os.environ, {"MIE_FRONTEND_ORIGIN": PROD_ORIGIN},
                 clear=False):
             self.assertEqual(
-                routes.absolute_redirect("/?oauth=connected&auth=t"),
-                PROD_ORIGIN + "/?oauth=connected&auth=t")
+                routes.absolute_redirect("/?oauth=connected&oauth_code=code"),
+                PROD_ORIGIN + "/?oauth=connected&oauth_code=code")
 
     def test_absolute_redirect_passes_non_relative_targets(self):
         with mock.patch.dict(
@@ -121,7 +121,7 @@ class TestFastApiCallbackRedirect(unittest.TestCase):
 
     def test_callback_location_uses_configured_console_origin(self):
         client = self._client()
-        body = success_body({"redirect": "/?oauth=connected&auth=tok"})
+        body = success_body({"redirect": "/?oauth=connected&oauth_code=code"})
         with mock.patch.dict(
                 os.environ, {"MIE_FRONTEND_ORIGIN": PROD_ORIGIN}, clear=False), \
                 mock.patch.object(routes, "_finish_google_callback",
@@ -131,13 +131,13 @@ class TestFastApiCallbackRedirect(unittest.TestCase):
                 follow_redirects=False)
         self.assertEqual(resp.status_code, 303)
         self.assertEqual(resp.headers["location"],
-                         PROD_ORIGIN + "/?oauth=connected&auth=tok")
+                         PROD_ORIGIN + "/?oauth=connected&oauth_code=code")
 
     def test_callback_falls_back_to_production_console_without_config(self):
         # backend.app is API-only: with no MIE_FRONTEND_ORIGIN it must still
         # land the browser on the known console instead of the API host.
         client = self._client()
-        body = success_body({"redirect": "/?oauth=connected&auth=tok"})
+        body = success_body({"redirect": "/?oauth=connected&oauth_code=code"})
         with mock.patch.dict(os.environ, {}, clear=False), \
                 mock.patch.object(routes, "_finish_google_callback",
                                   return_value=(200, body)):
@@ -147,7 +147,7 @@ class TestFastApiCallbackRedirect(unittest.TestCase):
                 follow_redirects=False)
         self.assertEqual(resp.status_code, 303)
         self.assertEqual(resp.headers["location"],
-                         PROD_ORIGIN + "/?oauth=connected&auth=tok")
+                         PROD_ORIGIN + "/?oauth=connected&oauth_code=code")
 
 
 # ---------------------------------------------------------------------------

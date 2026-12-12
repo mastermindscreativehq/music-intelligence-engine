@@ -29,6 +29,7 @@ from crawler.http import DEFAULT_USER_AGENT, StdlibHttpFetcher, utc_now_iso
 from crawler.page_finder import select_priority_pages, score_link
 from crawler.pages import parse_html
 from crawler.urls import InvalidUrlError, canonical_domain, normalize_url
+from submissions.links import assert_public_url
 
 from discovery import events as ev
 from discovery.models import (
@@ -104,11 +105,15 @@ class RadioDiscoveryEngine:
         event_logger: logging.Logger | None = None,
     ) -> None:
         self.provider = provider
+        # Same standard as DJ discovery: candidate URLs come from search
+        # results, so non-public destinations are refused before any request,
+        # including redirect hops. Injected fetchers are used as given.
         self.fetcher = fetcher or StdlibHttpFetcher(
             timeout_seconds=15.0,
             rate_limit_seconds=1.0,
             respect_robots=True,
             user_agent=DEFAULT_USER_AGENT,
+            url_guard=assert_public_url,
         )
         self.config = config or EngineConfig()
         self.log = event_logger or logger
@@ -272,6 +277,16 @@ class RadioDiscoveryEngine:
             url=homepage_url, ok=home_result.ok,
             error_kind=home_result.error_kind,
         )
+        if home_result.error_kind == "ssrf_blocked":
+            # A non-public destination is never a station source: drop the
+            # site rather than quarantining a record with the refused address.
+            result.failures.append(Failure(
+                stage="homepage_fetch",
+                error_kind="ssrf_blocked",
+                message=home_result.error_message or "non-public address refused",
+                url=homepage_url,
+            ))
+            return None
         if not home_result.ok:
             result.failures.append(Failure(
                 stage="homepage_fetch",
@@ -437,8 +452,7 @@ class RadioDiscoveryEngine:
         location_evidence: list[dict] = []
         if loc.evidence:
             for entry in loc.evidence:
-                entry.setdefault("source_url") or entry.setdefault(
-                    "source_url", homepage_url)
+                entry.setdefault("source_url", homepage_url)
                 if not entry.get("discovered_at"):
                     entry["discovered_at"] = now_iso
             location_evidence = list(loc.evidence)

@@ -400,7 +400,7 @@ function trackRow(track, detailBox, reload) {
       const data = await api.trackDetail(track.links.self);
       detailsShown = true;
       detailsButton.textContent = "Close";
-      detailBox.replaceChildren(trackDetailPanel(data, reload));
+      detailBox.replaceChildren(trackDetailPanel(data, () => reload({ preserveDetail: true })));
     } catch (error) {
       detailBox.replaceChildren(error instanceof ApiError
         ? errorBanner(error)
@@ -496,6 +496,8 @@ export function renderTracksView(root) {
       class: "subtle", type: "button",
       onClick: () => {
         state = { limit: 50, offset: 0 };
+        statusSelect.value = "";
+        limitSelect.value = "50";
         load();
       },
     }, "Reset"),
@@ -516,8 +518,8 @@ export function renderTracksView(root) {
     return el("div", { class: "actions-row" }, back, next);
   }
 
-  async function load() {
-    detailBox.replaceChildren();
+  async function load(options = {}) {
+    if (!options.preserveDetail) detailBox.replaceChildren();
     resultsCard.replaceChildren(el("p", { class: "dim" }, "Loading…"));
     try {
       const data = await api.tracks(state);
@@ -527,8 +529,10 @@ export function renderTracksView(root) {
           summaryLine(data.total, data.limit, data.offset)),
         data.total === 0
           ? el("p", { class: "dim" },
-            "No releases yet. Add one above by its title, artist and "
-            + "listening link.")
+            state.status
+              ? "No releases match the current filter. Try resetting the filter."
+              : "No releases yet. Add one above by its title, artist and "
+                + "listening link.")
           : el("table", { class: "results" },
             el("thead", {}, el("tr", {},
               el("th", {}, "release"), el("th", {}, "listening link"),

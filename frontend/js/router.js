@@ -8,6 +8,7 @@
  *                      CONTACTS / OUTREACH) — the primary outreach intake
  *   #/djs              DJ list (search + filters + open DJ profile)
  *   #/dj/<id>          DJ profile (identity + channels + outreach)
+ *   #/industry-targets US music-industry targets + outreach
  *   #/tracks           my music (releases to attach to outreach)
  *   #/opportunities    opportunity intelligence for a release (Phase 3)
  *   #/outreach         active outreach records (ready|sent|responded|follow_up)
@@ -36,6 +37,8 @@ export function startRouter(root, routes) {
       routes.list(root);
     } else if (hash === "#/djs") {
       routes.djs(root);
+    } else if (hash === "#/industry-targets") {
+      routes.industryTargets(root);
     } else if (hash === "#/tracks") {
       routes.tracks(root);
     } else if (hash === "#/outreach") {
@@ -60,6 +63,8 @@ export const stationHref = (identityKey) =>
 export const stationsHref = "#/stations";
 
 export const djsHref = "#/djs";
+
+export const industryTargetsHref = "#/industry-targets";
 
 export const djHref = (djId) => `#/dj/${encodeURIComponent(djId)}`;
 

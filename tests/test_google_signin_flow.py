@@ -115,9 +115,19 @@ class GoogleSignInFlowTests(unittest.TestCase):
                 f"/api/v1/auth/google/callback?code=the-code&state={state}",
                 follow_redirects=False)
 
-    @staticmethod
-    def _auth_token(location):
-        return parse_qs(urlparse(location).query)["auth"][0]
+    def _auth_token(self, location):
+        """Complete the browser handoff exactly as the SPA does.
+
+        The redirect must carry only a single-use ``oauth_code``, never the
+        session token. The code is redeemed with a POST to the real endpoint,
+        and the session token comes back in the response body.
+        """
+        query = parse_qs(urlparse(location).query)
+        self.assertNotIn("auth", query, "session token must not appear in the URL")
+        code = query["oauth_code"][0]
+        resp = self.client.post("/api/v1/auth/handoff", json={"code": code})
+        self.assertEqual(resp.status_code, 200)
+        return resp.json()["data"]["session"]["session_token"]
 
     def _me(self, token):
         return self.client.get(

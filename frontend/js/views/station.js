@@ -662,17 +662,22 @@ function stationRouteRecipient(contactsPayload, identityKey, intel,
 function releaseSelector() {
   const select = el("select", { name: "release", id: "station-release" });
   select.append(el("option", { value: "" }, "no music attached"));
+  if (!api.isLoggedIn()) {
+    select.append(el("option", { value: "", disabled: true },
+      "(Sign in to attach a release from My music)"));
+    return select;
+  }
   api.tracks({ status: "ready", limit: 200 })
     .then((data) => {
       const list = data.tracks || [];
       if (list.length === 0) {
         select.append(el("option", { value: "", disabled: true },
-          "(My music is empty — upload an MP3 first)"));
+          "(My music is empty — add a release first)"));
         return;
       }
       for (const track of list) {
         const option = el("option", { value: track.track_id },
-          track.original_filename || track.track_id);
+          track.title || track.original_filename || track.track_id);
         select.append(option);
       }
     })
@@ -937,7 +942,13 @@ function accessibilityCard(identityKey, container) {
     }
   });
 
-  card.append(rowsBox, el("div", { class: "actions-row" }, runButton));
+  // Running checks writes records and fetches the station's URLs, so it needs
+  // a signed-in operator (server-enforced). Anonymous visitors get a note
+  // instead of a button that can only return 401.
+  card.append(rowsBox, el("div", { class: "actions-row" },
+    api.isLoggedIn()
+      ? runButton
+      : el("p", { class: "dim" }, "Sign in to run link checks.")));
   return card;
 }
 

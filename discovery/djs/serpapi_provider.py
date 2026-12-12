@@ -49,6 +49,7 @@ from discovery.models import (
     SourceType,
 )
 from discovery.djs.http_provider import DiscoveryProviderNotConfigured
+from discovery.spend import SEARCH_REQUESTS_PER_RUN, SEARCH_RETRIES_PER_QUERY
 
 logger = logging.getLogger("mie.discovery.djs.serpapi")
 
@@ -60,7 +61,7 @@ DEFAULT_USER_AGENT = "MusicIntelligenceEngine/0.5 (+independent DJ discovery)"
 
 RETRYABLE_ERROR_KINDS = {"http_status", "connection_error", "timeout", "dns_error", "ssl_error", "transport_exception", "provider_error"}
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
-DEFAULT_MAX_RETRIES = 3
+DEFAULT_MAX_RETRIES = SEARCH_RETRIES_PER_QUERY  # approved: 1 retry per query
 DEFAULT_RETRY_BASE_DELAY = 0.5
 DEFAULT_RETRY_MAX_DELAY = 30.0
 
@@ -104,6 +105,12 @@ class SerpApiSearchDjsProvider:
     # existing DJ behavior and messages are byte-for-byte unchanged).
     provider_label = "DJ"
     default_user_agent = DEFAULT_USER_AGENT
+
+    # Spend control. ``request_budget`` caps search requests (retries included)
+    # for one search() call; None uses SEARCH_REQUESTS_PER_RUN. ``requests_issued``
+    # is the count actually made by the last search() call.
+    request_budget: int | None = None
+    requests_issued: int = 0
 
     def __init__(
         self,
@@ -224,6 +231,10 @@ class SerpApiSearchDjsProvider:
         seen_urls: set[str] = set()
         self.failures = []
         seen_queries: set[str] = set()
+        budget = (self.request_budget if self.request_budget is not None
+                  else SEARCH_REQUESTS_PER_RUN)
+        self.requests_issued = 0
+        budget_spent = False
         for query in queries:
             if len(out) >= request.limit:
                 break
@@ -233,11 +244,26 @@ class SerpApiSearchDjsProvider:
             seen_queries.add(norm_q)
             params = {"engine": "google", "q": query,
                       "api_key": self._api_key}
+            country_norm = (request.country or "").strip().lower()
+            if country_norm in {"us", "usa", "united states", "united states of america"}:
+                params["gl"] = "us"
+                params["hl"] = "en"
+                loc_parts = [p for p in (request.city, request.state_or_region, "United States") if p]
+                params["location"] = ", ".join(loc_parts)
             sep = "&" if "?" in self.base_url else "?"
             url = f"{self.base_url}{sep}{urlencode(params)}"
             attempt = 0
             result = None
             while attempt <= max_retries:
+                # Every attempt, including a retry, is a paid request.
+                if self.requests_issued >= budget:
+                    self.failures.append(self._query_failure(
+                        query, "budget_exhausted",
+                        f"search budget of {budget} requests reached for "
+                        "this run; query not sent"))
+                    budget_spent = True
+                    break
+                self.requests_issued += 1
                 try:
                     result = self._fetcher.fetch(url, timeout=self.timeout)
                 except Exception as exc:
@@ -271,12 +297,14 @@ class SerpApiSearchDjsProvider:
                 failure = self._query_failure(
                     query,
                     getattr(result, "error_kind", None) or "provider_error",
-                    getattr(result, "error_message", None) or f"HTTP {status}" if status else "")
+                    getattr(result, "error_message", None) or (f"HTTP {status}" if status else ""))
                 logger.warning(
                     "serpapi_google transport failure: %s; "
                     "continuing with remaining queries.", failure.message)
                 self.failures.append(failure)
                 result = None
+                break
+            if budget_spent:
                 break
             if result is None or not getattr(result, "ok", False):
                 continue

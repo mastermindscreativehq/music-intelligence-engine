@@ -39,6 +39,7 @@ Rules that must NEVER be broken here:
 from __future__ import annotations
 
 import logging
+import os
 import uuid
 from typing import Any, Callable
 
@@ -54,7 +55,11 @@ logger = logging.getLogger("mie.discovery.jobs")
 #
 # ``station`` is an accepted alias for ``radio``: station deep-research is the
 # radio target type (``discovery.radio``); both names select the same runner.
-SUPPORTED_ORGANIZATION_TYPES = ("dj", "radio", "station")
+SUPPORTED_ORGANIZATION_TYPES = (
+    "dj", "radio", "station",
+    "playlist_curator", "music_blog", "label_ar",
+    "festival_event", "influencer_creator", "other_target",
+)
 
 # Fields that belong to the automation envelope, not to DiscoveryRequest.
 _ENVELOPE_FIELDS = frozenset(("organization_type", "patterns"))
@@ -70,9 +75,21 @@ def _load_runners() -> dict[str, Callable[..., dict]]:
     if not _RUNNERS:
         from discovery.djs.jobs import run_dj_discovery_job
         from discovery.radio.jobs import run_radio_discovery_job
+        from discovery.industry_targets.jobs import run_industry_target_job
         _RUNNERS["dj"] = run_dj_discovery_job
         _RUNNERS["radio"] = run_radio_discovery_job
         _RUNNERS["station"] = run_radio_discovery_job
+        for _cat in (
+            "playlist_curator", "music_blog", "label_ar",
+            "festival_event", "influencer_creator", "other_target",
+        ):
+            _RUNNERS[_cat] = (
+                lambda repo, cfg, *, fetcher=None, request_budget=None, _c=_cat:
+                run_industry_target_job(
+                    repo, cfg, category=_c, fetcher=fetcher,
+                    request_budget=request_budget,
+                )
+            )
     return _RUNNERS
 
 
@@ -139,13 +156,14 @@ def prepare_discovery_job(payload: Any) -> tuple[str, dict]:
 
 def _base_report(run_id: str, org_type: str, config: dict, started: str, *,
                  status: str, error: str | None = None,
-                 completed_at: str | None = None) -> dict:
+                 completed_at: str | None = None,
+                 queries_run: int = 0) -> dict:
     return {
         "run_id": run_id,
         "organization_type": org_type,
         "config": config,
         "provider": None,
-        "queries_run": 0,
+        "queries_run": int(queries_run),
         "candidates_found": 0,
         "records_ingested": 0,
         "duplicates": 0,
@@ -160,7 +178,8 @@ def _base_report(run_id: str, org_type: str, config: dict, started: str, *,
 def execute_discovery_job(repository, run_id: str, org_type: str,
                           config: dict, *, fetcher: Any = None,
                           started_at: str | None = None,
-                          record_running: bool = False) -> dict:
+                          record_running: bool = False,
+                          reserved_requests: int = 0) -> dict:
     """Run ONE prepared discovery job and persist its run ledger report.
 
     Shared by the synchronous wrapper (``run_discovery_job``) and the
@@ -169,18 +188,26 @@ def execute_discovery_job(repository, run_id: str, org_type: str,
     (``completed`` / ``completed_with_failures`` / ``not_configured`` /
     ``failed``) and failures re-raise so the caller decides how to answer.
     Nothing is ever fabricated: unconfigured providers fail honestly.
+
+    ``reserved_requests`` is the search budget the caller reserved for this run
+    in the spend ledger (see ``discovery.spend``). The runner may not exceed it.
+    A failed run keeps the full reservation, because the spend before the
+    failure is unknown. A not-configured run spent nothing and releases it.
     """
     started = started_at or utc_now_iso()
+    reserved = int(reserved_requests or 0)
     if record_running:
         repository.record_discovery_job(_base_report(
-            run_id, org_type, config, started, status="running"))
+            run_id, org_type, config, started, status="running",
+            queries_run=reserved))
     ev.log_event(logger, "discovery_job_started", run_id=run_id,
                  organization_type=org_type, provider_note=None,
                  reserved_patterns=bool(config.get("patterns")))
 
     runner = _load_runners()[org_type]
     try:
-        result = runner(repository, dict(config), fetcher=fetcher)
+        result = runner(repository, dict(config), fetcher=fetcher,
+                        request_budget=reserved or None)
     except DiscoveryProviderNotConfigured as exc:
         report = _base_report(run_id, org_type, config, started,
                               status="not_configured", error=str(exc),
@@ -191,9 +218,13 @@ def execute_discovery_job(repository, run_id: str, org_type: str,
         raise
     except Exception as exc:  # never swallow an unexpected failure
         message = f"{type(exc).__name__}: {exc}"
+        used = getattr(exc, "requests_used", 0)
+        if not isinstance(used, int) or isinstance(used, bool) or used < 0:
+            used = 0
         report = _base_report(run_id, org_type, config, started,
                               status="failed", error=message,
-                              completed_at=utc_now_iso())
+                              completed_at=utc_now_iso(),
+                              queries_run=used)
         try:
             repository.record_discovery_job(report)
         except Exception:
@@ -230,7 +261,8 @@ def execute_discovery_job(repository, run_id: str, org_type: str,
     return report
 
 
-def run_discovery_job(repository, payload: dict, *, fetcher: Any = None) -> dict:
+def run_discovery_job(repository, payload: dict, *, fetcher: Any = None,
+                      request_budget: int | None = None) -> dict:
     """Validate + synchronously run one automation discovery job.
 
     Kept for direct callers and tests. The hosted API validates the envelope
@@ -238,7 +270,33 @@ def run_discovery_job(repository, payload: dict, *, fetcher: Any = None) -> dict
     instead; execution here is byte-for-byte the same pipeline.
     """
     org_type, config = prepare_discovery_job(payload)
+    if request_budget is None:
+        raw_budget = os.environ.get("MIE_SERPAPI_REQUEST_BUDGET", "").strip()
+        if raw_budget:
+            try:
+                request_budget = int(raw_budget)
+            except ValueError as exc:
+                raise ValueError(
+                    "MIE_SERPAPI_REQUEST_BUDGET must be an integer") from exc
+            if request_budget < 1:
+                raise ValueError(
+                    "MIE_SERPAPI_REQUEST_BUDGET must be at least 1")
     run_id = "job_" + uuid.uuid4().hex[:24]
     started = utc_now_iso()
+    # Reserve the search budget and record the run as running under one lock,
+    # so concurrent submissions cannot both spend the same remaining requests.
+    # SpendCapExceeded propagates before any provider is selected.
+    from discovery import spend
+    with spend.LEDGER_LOCK:
+        budget = spend.reserve_budget(repository)
+        effective_budget = budget if request_budget is None else min(
+            budget, max(0, int(request_budget)))
+        repository.record_discovery_job(_base_report(
+            run_id, org_type, config, started, status="running",
+            queries_run=effective_budget))
+    # ``request_budget`` is an optional per-call provider cap. The ledger still
+    # reserves the normal daily budget conservatively, while smoke tests and
+    # operators can intentionally limit actual paid requests.
     return execute_discovery_job(repository, run_id, org_type, config,
-                                 fetcher=fetcher, started_at=started)
+                                 fetcher=fetcher, started_at=started,
+                                 reserved_requests=effective_budget)

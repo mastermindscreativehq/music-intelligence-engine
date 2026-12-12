@@ -59,6 +59,7 @@ from backend.routes import (
     redirect_target,
 )
 
+from backend.storage_config import env_dsn, resolve_storage
 from database.service import PersistenceService
 from submissions import service as submission_service
 
@@ -200,8 +201,27 @@ def build_handler(service, static_root: Path, track_store=None,
                     "error": {"code": "route_not_found",
                               "message": f"no route for {path!r}"}})
 
-        do_PUT = do_POST
-        do_PATCH = do_POST
+        def do_PUT(self):   # noqa: N802 (http.server API)
+            parts = urlsplit(self.path)
+            path = unquote(parts.path)
+            if path == "/api/v1" or path.startswith("/api/v1/"):
+                self._api("PUT", path, parse_qs(parts.query))
+            else:
+                self._send_json(404, {
+                    "ok": False, "data": None,
+                    "error": {"code": "route_not_found",
+                              "message": f"no route for {path!r}"}})
+
+        def do_PATCH(self):   # noqa: N802 (http.server API)
+            parts = urlsplit(self.path)
+            path = unquote(parts.path)
+            if path == "/api/v1" or path.startswith("/api/v1/"):
+                self._api("PATCH", path, parse_qs(parts.query))
+            else:
+                self._send_json(404, {
+                    "ok": False, "data": None,
+                    "error": {"code": "route_not_found",
+                              "message": f"no route for {path!r}"}})
 
         # -- api -------------------------------------------------------------
         def _api(self, method: str, path: str, params: dict) -> None:
@@ -281,22 +301,12 @@ def create_server(db_path, host: str, port: int,
 
 def build_storage(db_path: str | None = None,
                   pg_dsn: str | None = None):
-    """SQLite via --db/MIE_DATABASE_PATH; PostgreSQL via --dsn/MIE_PG_DSN.
+    """Delegates to ``backend.storage_config.resolve_storage``.
 
-    Precedence is deterministic: an explicit ``db_path`` ALWAYS wins over a
-    PostgreSQL DSN, so an operator who asks for a local SQLite database never
-    silently connects to PostgreSQL just because ``MIE_PG_DSN`` is present in
-    the environment. A configured DSN is used only when no local database was
-    requested.
+    A configured PostgreSQL DSN wins. SQLite is used only for intentional local
+    operation and is never used on a hosted deployment.
     """
-    if db_path:
-        from database.service import PersistenceService
-        return PersistenceService(db_path)
-    if pg_dsn:
-        from database.pg_store import PostgresStorage
-        return PostgresStorage(dsn=pg_dsn)
-    raise SystemExit(
-        "--db or MIE_DATABASE_PATH (or --dsn / MIE_PG_DSN) is required")
+    return resolve_storage(db_path=db_path, pg_dsn=pg_dsn)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -322,7 +332,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="directory containing index.html")
     args = parser.parse_args(argv)
 
-    storage = build_storage(args.db, args.dsn)
+    storage = resolve_storage(db_path=args.db,
+                              pg_dsn=args.dsn or env_dsn())
     server = create_server(storage, args.host, args.port,
                            Path(args.static))
     print(f"operator UI listening on http://{args.host}:{args.port}"

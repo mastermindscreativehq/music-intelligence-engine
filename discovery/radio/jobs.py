@@ -31,6 +31,7 @@ from typing import Any
 
 from discovery.djs.http_provider import DiscoveryProviderNotConfigured
 from discovery.models import DiscoveryRequest
+from discovery.spend import requests_issued
 from discovery.radio.enrich_pipeline import EnrichmentEngine
 from discovery.radio.pipeline import RadioDiscoveryEngine
 from discovery.radio.qualify import QUALIFIED, REJECTED
@@ -57,7 +58,8 @@ def _build_enrichment(fetcher: Any) -> EnrichmentEngine:
 
 
 def run_radio_discovery_job(repository, config: dict, *,
-                            fetcher: Any = None) -> dict:
+                            fetcher: Any = None,
+                            request_budget: int | None = None) -> dict:
     """Execute one station discovery job; returns the run counters.
 
     ``config`` holds ONLY the shared ``DiscoveryRequest`` fields (the
@@ -72,6 +74,8 @@ def run_radio_discovery_job(repository, config: dict, *,
             "station discovery provider is not configured: set "
             "SERPAPI_API_KEY (and optionally SERPAPI_BASE_URL) in .env — "
             "see .env.example")
+    if request_budget is not None:
+        provider.request_budget = request_budget
 
     request = DiscoveryRequest.from_dict(config)
     engine = RadioDiscoveryEngine(provider, fetcher=fetcher)
@@ -111,10 +115,15 @@ def run_radio_discovery_job(repository, config: dict, *,
     enriched = enrichment.enrich_records(qualified + needs_review)
 
     ingest = ingest_station_discovery(repository, enriched.records)
-    provider_failures = len(getattr(discovery, "failures", None) or [])
+    # Only provider-stage failures are search failures. Homepage/priority-page
+    # fetch failures from the pipeline are counted under their own category.
+    all_failures = list(getattr(discovery, "failures", None) or [])
+    provider_failures = sum(1 for f in all_failures
+                            if getattr(f, "stage", None) == "provider")
+    pipeline_failures = len(all_failures) - provider_failures
     return {
         "provider": _provider_label(provider),
-        "queries_run": len(discovery.queries),
+        "queries_run": requests_issued(provider, default=len(discovery.queries)),
         "searches_succeeded": max(0, len(discovery.queries) - provider_failures),
         "searches_failed": provider_failures,
         "candidates_found": len(discovery.records),
@@ -126,9 +135,10 @@ def run_radio_discovery_job(repository, config: dict, *,
                               + int(ingest.get("merged") or 0),
         "duplicates": int(ingest.get("duplicates_removed") or 0)
                       + int(ingest.get("merged") or 0),
-        "failures": provider_failures + enriched.failure_count
+        "failures": len(all_failures) + enriched.failure_count
                     + len(ingest.get("failures") or []),
         "failure_categories": {"provider": provider_failures,
+                               "pipeline": pipeline_failures,
                                "enrichment": enriched.failure_count,
                                "ingest": len(ingest.get("failures") or [])},
     }

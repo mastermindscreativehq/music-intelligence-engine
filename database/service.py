@@ -175,6 +175,12 @@ _STATION_EXCLUDED_SQL = (
 _STATION_HIDDEN_SQL = (
     "(" + _STATION_QUARANTINED_SQL + " OR " + _STATION_EXCLUDED_SQL + ")")
 
+# Qualification filter values that ASK FOR quarantined rows. When one is
+# requested, the quarantine part of the default hide is dropped for that query;
+# otherwise the filter intersects with its own exclusion and matches nothing.
+_QUARANTINE_FILTER_VALUES = (
+    "needs_review", "review", "needs-review", "rejected", "reject")
+
 # ---------------------------------------------------------------------------
 # Operator field overrides (``raw_metadata.operator_overrides``)
 # ---------------------------------------------------------------------------
@@ -876,6 +882,56 @@ class PersistenceService(AuthStoreMixin):
 
     # -- read side (API support) ---------------------------------------------
 
+    def list_stations_audit(self, limit: int = 500, offset: int = 0) \
+            -> tuple[list[dict], int]:
+        """Return only columns required by the read-only discovery audit."""
+        with self._lock:
+            total = int(self._conn.execute(
+                "SELECT COUNT(*) AS n FROM stations").fetchone()["n"])
+            rows = self._conn.execute(
+                """SELECT identity_key, name, website, domain, identity_kind,
+                        status, first_stored_at,
+                        json_extract(raw_metadata, '$.qualification.verdict')
+                            AS qualification_verdict,
+                        json_extract(raw_metadata, '$.exclusion.active')
+                            AS exclusion_active,
+                        (source_urls IS NOT NULL AND source_urls NOT IN ('', '[]', 'null'))
+                            AS has_source_urls
+                   FROM stations
+                  ORDER BY lower(name), identity_key LIMIT ? OFFSET ?""",
+                (int(limit), int(offset))).fetchall()
+        import json as _json
+        items = []
+        for row in rows:
+            item = dict(row)
+            item["source_urls"] = ["__present__"] if item.pop(
+                "has_source_urls") else []
+            item["raw_metadata"] = {
+                "qualification": {"verdict": item.pop("qualification_verdict")},
+                "exclusion": {"active": item.pop("exclusion_active")},
+            }
+            items.append(item)
+        return items, total
+
+    def audit_station_visibility(self) -> tuple[int, int, int]:
+        """Count the audit listing buckets without sorting or selecting rows."""
+        visible_sql = (
+            f"({_DEV_FIXTURE_EXCLUSION_SQL}) AND "
+            f"NOT ({_STATION_HIDDEN_SQL})")
+        with self._lock:
+            visible = int(self._conn.execute(
+                f"SELECT COUNT(*) AS n FROM stations WHERE {visible_sql}"
+            ).fetchone()["n"])
+            fixtures = int(self._conn.execute(
+                f"SELECT COUNT(*) AS n FROM stations "
+                f"WHERE NOT ({_DEV_FIXTURE_EXCLUSION_SQL})"
+            ).fetchone()["n"])
+            hidden = int(self._conn.execute(
+                f"SELECT COUNT(*) AS n FROM stations "
+                f"WHERE ({_STATION_HIDDEN_SQL})"
+            ).fetchone()["n"])
+        return visible, fixtures, hidden
+
     def list_stations(self, limit: int = 50, offset: int = 0,
                       q: str | None = None,
                       status: str | None = None,
@@ -884,7 +940,11 @@ class PersistenceService(AuthStoreMixin):
                       country: str | None = None,
                       min_confidence: float | None = None,
                       exclude_dev: bool = False,
-                      exclude_quarantined: bool = False
+                      exclude_quarantined: bool = False,
+                      station_type: str | None = None,
+                      category: str | None = None,
+                      qualification_status: str | None = None,
+                      review_status: str | None = None
                       ) -> tuple[list[dict], int] | tuple[list[dict], int, int] \
                             | tuple[list[dict], int, int, int]:
         clauses, params = [], []
@@ -895,7 +955,7 @@ class PersistenceService(AuthStoreMixin):
             clauses.append("status = ?")
             params.append(status)
         # Phase 6 additive filters (Phase 7 preview). JSON-array columns are
-        # matched as text substrings — portable across SQLite and PostgreSQL.
+        # matched as text substrings � portable across SQLite and PostgreSQL.
         if genre:
             clauses.append("genres LIKE ? ESCAPE '\\'")
             params.append("%" + _like_escape(genre) + "%")
@@ -908,14 +968,62 @@ class PersistenceService(AuthStoreMixin):
         if min_confidence is not None:
             clauses.append("confidence_score >= ?")
             params.append(float(min_confidence))
+        # Parity with PostgreSQL (pg_store.list_stations): the same filter names
+        # and the same meaning, implemented over the stored JSON.
+        if station_type or category:
+            st = str(station_type or category).strip().lower()
+            clauses.append("LOWER(COALESCE(station_type, '')) LIKE ? ESCAPE '\\'")
+            params.append("%" + _like_escape(st) + "%")
+        verdict = "COALESCE(json_extract(raw_metadata, '$.qualification.verdict'), '')"
+        if qualification_status:
+            qs = str(qualification_status).strip().lower()
+            if qs in ("qualified", "qual"):
+                clauses.append(f"{verdict} = 'qualified'")
+            elif qs in ("needs_review", "review", "needs-review"):
+                clauses.append(f"{verdict} = 'needs_review'")
+            elif qs in ("rejected", "reject"):
+                clauses.append(f"{verdict} = 'rejected'")
+            else:
+                clauses.append(f"{verdict} LIKE ? ESCAPE '\\'")
+                params.append("%" + _like_escape(qs) + "%")
+        if review_status:
+            rs = str(review_status).strip().lower()
+            excluded_text = ("CAST(COALESCE(json_extract(raw_metadata, "
+                             "'$.exclusion.active'), 'false') AS TEXT)")
+            if rs in ("needs_review", "review"):
+                clauses.append(f"{verdict} = 'needs_review'")
+            elif rs in ("reviewed", "done"):
+                clauses.append(f"{verdict} <> 'needs_review'")
+            elif rs in ("excluded",):
+                clauses.append(_STATION_EXCLUDED_SQL)
+            else:
+                clauses.append(f"({verdict} LIKE ? ESCAPE '\\' "
+                               f"OR {excluded_text} LIKE ? ESCAPE '\\')")
+                params.extend(["%" + _like_escape(rs) + "%",
+                               "%" + _like_escape(rs) + "%"])
         base_where = " AND ".join(clauses)
         where = f"WHERE {base_where}" if base_where else ""
+
+        # What the default hide removes. An explicit quarantine filter
+        # (needs_review / rejected) or an explicit "excluded" review filter
+        # names exactly those rows, so that part of the hide is dropped for
+        # this query. Every other part of the hide still applies.
+        qs_norm = str(qualification_status or "").strip().lower()
+        rs_norm = str(review_status or "").strip().lower()
+        hide_parts = []
+        if exclude_quarantined:
+            if qs_norm not in _QUARANTINE_FILTER_VALUES \
+                    and rs_norm not in ("needs_review", "review"):
+                hide_parts.append(_STATION_QUARANTINED_SQL)
+            if rs_norm != "excluded":
+                hide_parts.append(_STATION_EXCLUDED_SQL)
+        hide_sql = " OR ".join(hide_parts)
 
         visible_clauses = list(clauses)
         if exclude_dev:
             visible_clauses.append("(" + _DEV_FIXTURE_EXCLUSION_SQL + ")")
-        if exclude_quarantined:
-            visible_clauses.append("NOT (" + _STATION_HIDDEN_SQL + ")")
+        if hide_sql:
+            visible_clauses.append("NOT (" + hide_sql + ")")
         visible_where = (
             "WHERE " + " AND ".join(visible_clauses)
             if visible_clauses else "")
@@ -941,10 +1049,10 @@ class PersistenceService(AuthStoreMixin):
                     f"SELECT COUNT(*) AS n FROM stations {dev_where}",
                     params).fetchone()["n"]
             quarantined_excluded = 0
-            if exclude_quarantined:
+            if hide_sql:
                 q_where = (
-                    f"{where} AND {_STATION_HIDDEN_SQL}"
-                    if where else f"WHERE {_STATION_HIDDEN_SQL}")
+                    f"{where} AND ({hide_sql})"
+                    if where else f"WHERE ({hide_sql})")
                 quarantined_excluded = self._conn.execute(
                     f"SELECT COUNT(*) AS n FROM stations {q_where}",
                     params).fetchone()["n"]
@@ -1167,6 +1275,12 @@ class PersistenceService(AuthStoreMixin):
         Used by the background discovery worker so an in-flight job never
         holds the shared request-thread connection.
         """
+        if str(self.db_path).strip() in (":memory:", ""):
+            # Each connection to ":memory:" is a separate, empty database, so a
+            # clone would silently diverge from this storage. Refuse explicitly.
+            raise ValueError(
+                "clone() is not supported for an in-memory SQLite database; "
+                "use a file-backed database")
         return PersistenceService(self.db_path)
 
     def get_discovery_job(self, run_id: str) -> dict | None:
@@ -1192,6 +1306,37 @@ class PersistenceService(AuthStoreMixin):
             "started_at": row["started_at"],
             "completed_at": row["completed_at"] or None,
         }
+
+    def list_discovery_jobs(self, limit: int = 200) -> list[dict]:
+        """Newest-first stored discovery job runs (read-only, for audit)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM discovery_jobs ORDER BY started_at DESC, "
+                "run_id DESC LIMIT ?", (int(limit),)).fetchall()
+        return [{
+            "run_id": row["run_id"],
+            "organization_type": row["organization_type"],
+            "provider": row["provider"],
+            "status": row["status"],
+            "queries_run": int(row["queries_run"]),
+            "candidates_found": int(row["candidates_found"]),
+            "records_ingested": int(row["records_ingested"]),
+            "duplicates": int(row["duplicates"]),
+            "failures": int(row["failures"]),
+            "error": row["error_message"],
+            "started_at": row["started_at"],
+            "completed_at": row["completed_at"] or None,
+        } for row in rows]
+
+    def list_ingestion_runs(self, limit: int = 200) -> list[dict]:
+        """Newest-first ingestion runs with their source (read-only, audit)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT run_id, source, started_at, completed_at, "
+                "records_accepted, records_failed FROM ingestion_runs "
+                "ORDER BY started_at DESC, run_id DESC LIMIT ?",
+                (int(limit),)).fetchall()
+        return [dict(row) for row in rows]
 
     def update_station_qualification(self, identity_key: str,
                                      qualification: dict | None) -> bool:
@@ -1738,6 +1883,56 @@ class PersistenceService(AuthStoreMixin):
 
     # -- Phase 4: DJ intelligence ---------------------------------------------
 
+    def list_djs_audit(self, limit: int = 500, offset: int = 0) \
+            -> tuple[list[dict], int]:
+        """Return only columns required by the read-only discovery audit."""
+        with self._lock:
+            total = int(self._conn.execute(
+                "SELECT COUNT(*) AS n FROM djs").fetchone()["n"])
+            rows = self._conn.execute(
+                """SELECT dj_id, name, station_name, platform, first_stored_at,
+                        json_extract(verification,
+                                     '$.classification.verdict')
+                            AS classification_verdict,
+                        json_extract(verification, '$.discovered_from')
+                            AS discovered_from,
+                        json_extract(verification, '$.fixture') AS fixture,
+                        (source_urls IS NOT NULL AND source_urls NOT IN ('', '[]', 'null'))
+                            AS has_source_urls
+                   FROM djs
+                  ORDER BY lower(name), dj_id LIMIT ? OFFSET ?""",
+                (int(limit), int(offset))).fetchall()
+        import json as _json
+        items = []
+        for row in rows:
+            item = dict(row)
+            item["source_urls"] = ["__present__"] if item.pop(
+                "has_source_urls") else []
+            item["verification"] = {
+                "classification": {"verdict": item.pop("classification_verdict") or ""},
+                "discovered_from": item.pop("discovered_from") or "",
+                "fixture": bool(item.pop("fixture")),
+            }
+            items.append(item)
+        return items, total
+
+    def audit_dj_visibility(self) -> tuple[int, int, int]:
+        """Count the DJ audit listing buckets without sorting or selecting rows."""
+        with self._lock:
+            visible = int(self._conn.execute(
+                f"SELECT COUNT(*) AS n FROM djs WHERE "
+                f"({_DEV_DJ_FIXTURE_EXCLUSION_SQL}) AND "
+                f"NOT ({_DJ_REJECTED_SQL})"
+            ).fetchone()["n"])
+            fixtures = int(self._conn.execute(
+                f"SELECT COUNT(*) AS n FROM djs "
+                f"WHERE NOT ({_DEV_DJ_FIXTURE_EXCLUSION_SQL})"
+            ).fetchone()["n"])
+            rejected = int(self._conn.execute(
+                f"SELECT COUNT(*) AS n FROM djs WHERE {_DJ_REJECTED_SQL}"
+            ).fetchone()["n"])
+        return visible, fixtures, rejected
+
     def list_djs(self, limit: int = 50, offset: int = 0,
                  q: str | None = None,
                  genre: str | None = None,
@@ -1815,32 +2010,46 @@ class PersistenceService(AuthStoreMixin):
             elif aff in ("unknown", "affiliation_unknown", "unconfirmed"):
                 clauses.append("(NOT " + indep_evidence + ") AND NOT " + has_confirmed_aff)
             elif aff in ("needs_review", "needs review"):
-                clauses.append("(LOWER(COALESCE(verification,'')) LIKE '%needs_review%')")
+                clauses.append("LOWER(COALESCE(json_extract(verification, '$.review_status'), '')) LIKE '%needs_review%'")
             else:
                 raise ValueError(f"Invalid affiliation filter: {affiliation}")
+        # Exact field semantics, mirroring pg_store.list_djs. A substring match
+        # over the whole JSON is wrong: "not_qualified" contains "qualified".
         if verification_status:
             vs = str(verification_status).strip().lower()
+            verdict_sql = "COALESCE(json_extract(verification, '$.classification.verdict'), '')"
             if vs in ("verified", "verified_status"):
-                clauses.append("(LOWER(COALESCE(verification,'')) LIKE '%\"verdict\"%' AND LOWER(COALESCE(verification,'')) LIKE '%qualified%')")
+                clauses.append(f"{verdict_sql} = 'qualified'")
             elif vs in ("needs_verification", "needs verification", "unverified"):
-                clauses.append("(LOWER(COALESCE(verification,'')) NOT LIKE '%qualified%')")
+                clauses.append(f"{verdict_sql} <> 'qualified'")
             elif vs in ("not_qualified", "rejected"):
-                clauses.append("(LOWER(COALESCE(verification,'')) LIKE '%rejected%')")
+                clauses.append(f"{verdict_sql} = 'rejected'")
             else:
-                clauses.append("(LOWER(COALESCE(verification,'')) LIKE ?)")
-                params.append("%" + _like_escape(verification_status) + "%")
+                like = "%" + _like_escape(vs) + "%"
+                status_sql = "COALESCE(json_extract(verification, '$.status'), '')"
+                clauses.append(f"(LOWER({verdict_sql}) LIKE ? ESCAPE '\\' "
+                               f"OR LOWER({status_sql}) LIKE ? ESCAPE '\\')")
+                params.extend([like, like])
         if review_status:
             rs = str(review_status).strip().lower()
+            top_sql = "COALESCE(json_extract(verification, '$.review_status'), '')"
+            nested_sql = "COALESCE(json_extract(verification, '$.classification.review_status'), '')"
             if rs in ("needs_review", "needs review", "review_required"):
-                clauses.append("(LOWER(COALESCE(verification,'')) LIKE '%review_status%' AND LOWER(COALESCE(verification,'')) LIKE '%needs_review%')")
+                clauses.append(f"(LOWER({top_sql}) LIKE '%needs_review%' "
+                               f"OR LOWER({nested_sql}) LIKE '%needs_review%')")
             elif rs in ("reviewed", "done", "complete"):
-                clauses.append("(LOWER(COALESCE(verification,'')) LIKE '%review_status%' AND LOWER(COALESCE(verification,'')) LIKE '%reviewed%')")
+                clauses.append(f"(LOWER({top_sql}) LIKE '%reviewed%' "
+                               f"OR LOWER({nested_sql}) LIKE '%reviewed%')")
             else:
-                clauses.append("(LOWER(COALESCE(verification,'')) LIKE ?)")
-                params.append("%" + _like_escape(review_status) + "%")
+                like = "%" + _like_escape(rs) + "%"
+                status_sql = "COALESCE(json_extract(verification, '$.status'), '')"
+                clauses.append(f"(LOWER({top_sql}) LIKE ? ESCAPE '\\' "
+                               f"OR LOWER({nested_sql}) LIKE ? ESCAPE '\\' "
+                               f"OR LOWER({status_sql}) LIKE ? ESCAPE '\\')")
+                params.extend([like, like, like])
         if source:
-            clauses.append("(LOWER(COALESCE(verification,'')) LIKE '%discovered_from%' AND LOWER(COALESCE(verification,'')) LIKE ?)")
-            params.append("%" + _like_escape(source) + "%")
+            clauses.append("LOWER(COALESCE(json_extract(verification, '$.discovered_from'), '')) LIKE ? ESCAPE '\\'")
+            params.append("%" + _like_escape(str(source).strip().lower()) + "%")
         has_contact_sql = (
             "EXISTS (SELECT 1 FROM dj_channels c WHERE c.dj_id = djs.dj_id)")
         if has_contact is True:
@@ -1916,6 +2125,150 @@ class PersistenceService(AuthStoreMixin):
                 "SELECT * FROM djs WHERE dj_id=?",
                 (dj_id,)).fetchone()
         return self._dj_from_row(row) if row else None
+
+    def get_industry_target_channels(self, target_id: str) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT channel, value, source_url, verified_at "
+                "FROM industry_target_channels WHERE target_id=? "
+                "ORDER BY channel, value",
+                (target_id,),
+            ).fetchall()
+        return [
+            {
+                "channel": r["channel"],
+                "value": r["value"],
+                "source_url": r["source_url"],
+                "verified_at": r["verified_at"],
+            }
+            for r in rows
+        ]
+
+    def list_industry_targets(
+        self,
+        *,
+        category: str | None = None,
+        country: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[dict], int]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if category:
+            clauses.append("category = ?")
+            params.append(category.strip().lower())
+        if country:
+            clauses.append("UPPER(COALESCE(country, '')) = ?")
+            params.append(country.strip().upper())
+        where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            total = int(
+                self._conn.execute(
+                    f"SELECT COUNT(*) AS n FROM industry_targets{where_sql}",
+                    params,
+                ).fetchone()["n"]
+            )
+            rows = self._conn.execute(
+                f"SELECT * FROM industry_targets{where_sql} "
+                "ORDER BY first_stored_at DESC, target_id ASC LIMIT ? OFFSET ?",
+                [*params, int(limit), int(offset)],
+            ).fetchall()
+        items: list[dict] = []
+        for r in rows:
+            item = dict(r)
+            for col in ("genres", "formats", "source_urls"):
+                raw_val = item.get(col)
+                if isinstance(raw_val, str):
+                    try:
+                        import json as _json
+                        item[col] = _json.loads(raw_val)
+                    except Exception:
+                        item[col] = []
+                elif raw_val is None:
+                    item[col] = []
+            raw_ver = item.get("verification")
+            if isinstance(raw_ver, str):
+                try:
+                    import json as _json
+                    item["verification"] = _json.loads(raw_ver) or {}
+                except Exception:
+                    item["verification"] = {}
+            elif raw_ver is None:
+                item["verification"] = {}
+            items.append(item)
+        return items, total
+
+    def save_industry_target(
+        self, record: dict, channels: list[dict] | None = None
+    ) -> None:
+        """Upsert one US music-industry target and replace its source-backed channels."""
+        import json as _json
+        now = utc_now_iso()
+        channels = channels or []
+        target_id = record["target_id"]
+        with self._lock, self._conn:
+            existing = self._conn.execute(
+                "SELECT first_stored_at FROM industry_targets WHERE target_id=?",
+                (target_id,),
+            ).fetchone()
+            first_stored = existing["first_stored_at"] if existing else now
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO industry_targets(
+                    target_id, category, name, role, organization, platform,
+                    country, state_or_region, city, genres, formats,
+                    source_urls, verification, discovered_at,
+                    last_observed_at, first_stored_at, last_stored_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    target_id,
+                    record["category"],
+                    record["name"],
+                    record.get("role"),
+                    record.get("organization"),
+                    record.get("platform"),
+                    (record.get("country") or "US").strip().upper(),
+                    record.get("state_or_region"),
+                    record.get("city"),
+                    _json.dumps(record.get("genres") or []),
+                    _json.dumps(record.get("formats") or []),
+                    _json.dumps(record.get("source_urls") or []),
+                    _json.dumps(record.get("verification") or {}),
+                    record.get("discovered_at") or now,
+                    record.get("last_observed_at") or now,
+                    first_stored,
+                    str(record.get("last_stored_at") or now),
+                ),
+            )
+            self._conn.execute(
+                "DELETE FROM industry_target_channels WHERE target_id=?",
+                (target_id,),
+            )
+            for ch in channels:
+                val = (ch.get("value") or "").strip()
+                src = (ch.get("source_url") or "").strip()
+                if not val or not src:
+                    continue
+                self._conn.execute(
+                    "INSERT INTO industry_target_channels("
+                    "target_id, channel, value, source_url, verified_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        target_id,
+                        ch.get("channel"),
+                        val,
+                        src,
+                        ch.get("verified_at"),
+                    ),
+                )
+
+    def delete_industry_target(self, target_id: str) -> str | None:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM industry_targets WHERE target_id=?", (target_id,)
+            )
+            return target_id if cur.rowcount else None
 
     def get_dj_channels(self, dj_id: str) -> list[dict]:
         with self._lock:

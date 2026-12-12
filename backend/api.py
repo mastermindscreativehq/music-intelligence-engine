@@ -140,8 +140,11 @@ def build_handler(service: PersistenceService, track_store=None,
         def do_DELETE(self):   # noqa: N802 (http.server API)
             self._dispatch("DELETE")
 
-        do_PUT = do_POST
-        do_PATCH = do_POST
+        def do_PUT(self):   # noqa: N802 (http.server API)
+            self._dispatch("PUT")
+
+        def do_PATCH(self):   # noqa: N802 (http.server API)
+            self._dispatch("PATCH")
 
     return RadioIntelligenceAPIHandler
 

@@ -80,26 +80,24 @@ function setAuthToken(token) {
   }
 }
 
-// Adopt the session handed back by the Google OAuth redirect. The callback
-// lands the browser on "/?oauth=connected[&auth=<token>]"; we store the
-// token and strip it from the address bar (history.replaceState) so it never
-// lingers in the URL, browser history, or a shared link. Returns a small
-// descriptor so boot code can route the operator back to the composer.
+// Read the Google OAuth redirect. The callback lands the browser on
+// "/?oauth=connected&oauth_code=<code>" (success) or "/?oauth=error&reason=<code>".
+// The session token is NEVER in the URL: the code is single-use and short-lived
+// and is exchanged with redeemAuthHandoff(). This strips the OAuth parameters
+// from the address bar (history.replaceState) and returns the code so boot code
+// can finish the sign-in.
 export function adoptAuthFromUrl() {
   let url;
   try {
     url = new URL(window.location.href);
   } catch (error) {
-    return { adopted: false, oauth: null, reason: null };
+    return { handoffCode: null, oauth: null, reason: null };
   }
-  const token = url.searchParams.get("auth") || "";
+  const handoffCode = url.searchParams.get("oauth_code") || "";
   const oauth = url.searchParams.get("oauth");
   const reason = url.searchParams.get("reason");
-  if (token) {
-    setAuthToken(token);
-  }
-  if (token || oauth) {
-    url.searchParams.delete("auth");
+  if (handoffCode || oauth) {
+    url.searchParams.delete("oauth_code");
     url.searchParams.delete("oauth");
     url.searchParams.delete("reason");
     const cleaned = url.pathname + (url.search || "") + url.hash;
@@ -109,7 +107,25 @@ export function adoptAuthFromUrl() {
       /* ignore */
     }
   }
-  return { adopted: Boolean(token), oauth, reason };
+  return { handoffCode: handoffCode || null, oauth, reason };
+}
+
+// Exchange the single-use handoff code for the session token. This is a POST,
+// so the token travels in a response body and never in a URL. Resolves true
+// when a session was stored, false when the code is expired or already used.
+export async function redeemAuthHandoff(code) {
+  if (!code) return false;
+  try {
+    const res = await send(API_BASE_URL + "/api/v1/auth/handoff",
+      { method: "POST", body: JSON.stringify({ code }),
+        headers: { "Content-Type": "application/json" } });
+    const token = res && res.session && res.session.session_token;
+    if (!token) return false;
+    setAuthToken(token);
+    return true;
+  } catch (error) {
+    return false;
+  }
 }
 
 function mergeHeaders(base, extra) {
@@ -325,16 +341,7 @@ export const api = {
     send(API_BASE_URL + "/api/v1/outreach/draft-email",
       { method: "POST", body: JSON.stringify(payload),
         headers: { "Content-Type": "application/json" } }),
-  // Auth
-  login: async (email) => {
-    const res = await send(API_BASE_URL + "/api/v1/auth/login",
-      { method: "POST", body: JSON.stringify({ email }),
-        headers: { "Content-Type": "application/json" } });
-    if (res && res.session && res.session.session_token) {
-      setAuthToken(res.session.session_token);
-    }
-    return res;
-  },
+  // Auth (sign-in is Google OAuth only; see adoptAuthFromUrl/redeemAuthHandoff)
   me: () => request(API_BASE_URL + "/api/v1/auth/me"),
   // Operator-editable display name. The email is the sign-in identity and is
   // never changed here; an empty string clears the name.
@@ -382,6 +389,13 @@ export const api = {
     request(API_BASE_URL + "/api/v1/opportunities", params),
   // Phase 4: DJ intelligence.
   djs: (params) => request(API_BASE_URL + "/api/v1/djs", params),
+  industryTargets: (params) =>
+    request(API_BASE_URL + "/api/v1/industry-targets", params),
+  industryTarget: (id) =>
+    request(API_BASE_URL + `/api/v1/industry-targets/${encodeURIComponent(id)}`),
+  deleteIndustryTarget: (id) =>
+    send(API_BASE_URL + `/api/v1/industry-targets/${encodeURIComponent(id)}`,
+      { method: "DELETE" }),
   dj: (id) =>
     request(API_BASE_URL + `/api/v1/djs/${encodeURIComponent(id)}`),
   createDj: (payload) =>
@@ -397,6 +411,7 @@ export const api = {
       { method: "DELETE" }),
   setAuthToken,
   adoptAuthFromUrl,
+  redeemAuthHandoff,
 };
 
 /* Phase 8 addition: POST-capable companion to request(), sharing the same

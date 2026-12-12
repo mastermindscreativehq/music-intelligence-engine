@@ -150,6 +150,40 @@ class AuthStoreMixin:
             (now, state, now),
         )
 
+    # -- one-time OAuth sign-in handoff (see schema v17 / postgres 0016) ------
+
+    def auth_create_handoff(self, handoff: dict) -> None:
+        """Store a handoff by the SHA-256 hash of its code (never the code)."""
+        ph = self._AUTH_PLACEHOLDER
+        self._auth_write(
+            "INSERT INTO oauth_handoff "
+            "(code_hash, user_id, created_at, expires_at) "
+            f"VALUES ({ph}, {ph}, {ph}, {ph})",
+            (handoff["code_hash"], handoff["user_id"],
+             handoff["created_at"], handoff["expires_at"]),
+        )
+
+    def auth_consume_handoff(self, code_hash: str, now: str):
+        """Atomically redeem a still-valid handoff, else return ``None``.
+
+        ``DELETE ... RETURNING`` reads and removes the row in one statement, so
+        at most one redemption can ever succeed, even when two processes or
+        replicas race on the same code. An expired row is not returned (it is
+        purged by :meth:`auth_purge_expired_handoffs`).
+        """
+        ph = self._AUTH_PLACEHOLDER
+        return self._auth_write_returning(
+            "DELETE FROM oauth_handoff "
+            f"WHERE code_hash={ph} AND expires_at > {ph} "
+            "RETURNING user_id",
+            (code_hash, now),
+        )
+
+    def auth_purge_expired_handoffs(self, now: str) -> int:
+        ph = self._AUTH_PLACEHOLDER
+        return self._auth_write(
+            f"DELETE FROM oauth_handoff WHERE expires_at <= {ph}", (now,))
+
     # -- connected Google / Gmail accounts -----------------------------------
 
     def auth_get_google_account(self, user_id: str):

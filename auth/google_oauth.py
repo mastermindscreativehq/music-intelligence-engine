@@ -87,11 +87,13 @@ class GoogleOAuth:
             raise RuntimeError("Google OAuth not configured")
         flow = self._flow(scopes or SIGNIN_SCOPES)
         flow.redirect_uri = GOOGLE_REDIRECT_URI
-        # Use the caller-supplied verifier (persisted with the state); only if
-        # none is given does the library autogenerate one. authorization_url()
-        # embeds the matching S256 challenge in the URL.
-        if code_verifier is not None:
-            flow.code_verifier = code_verifier
+        # PKCE is never silently disabled. The library only adds the S256
+        # challenge when flow.code_verifier is set, and it does not autogenerate
+        # one for this flow. So: use the caller-supplied verifier (persisted with
+        # the state), otherwise generate one here, and always return it.
+        if code_verifier is None:
+            code_verifier = self.new_code_verifier()
+        flow.code_verifier = code_verifier
         auth_url, _ = flow.authorization_url(
             access_type="offline",
             # Incremental authorization: a later Gmail-connect hop reuses the
