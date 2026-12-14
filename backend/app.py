@@ -11,6 +11,7 @@ Phase 6-8 additions:
     GET  /api/v1/stations/{identity_key}/intelligence
     GET  /api/v1/stations/{identity_key}/contacts
     GET  /api/v1/stations/{identity_key}/verification      (Phase 6)
+    GET  /api/v1/industry-targets?category&country&limit&offset
     POST /api/v1/ingest                                    (Phase 6)
     GET  /api/v1/runs/{run_id}                             (Phase 6)
     POST /api/v1/tracks                                    (Phase 8)
@@ -514,6 +515,30 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
         user = _require_session(request)
         account = storage.auth_get_google_account(user["user_id"])
         return success_body({"providers": provider_descriptors(account)})
+
+
+    @app.get("/api/v1/industry-targets")
+    def list_industry_targets(
+            limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
+            offset: int = Query(0, ge=0),
+            category: str | None = None,
+            country: str | None = None):
+        rows, total = storage.list_industry_targets(
+            category=category, country=country,
+            limit=limit, offset=offset)
+        targets = []
+        for row in rows:
+            item = dict(row)
+            channels = storage.get_industry_target_channels(row["target_id"])
+            item["channels"] = channels
+            item["channel_count"] = len(channels)
+            targets.append(item)
+        return success_body({
+            "industry_targets": targets,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        })
 
 
     @app.get("/api/v1/health")

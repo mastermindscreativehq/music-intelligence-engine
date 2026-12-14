@@ -245,6 +245,24 @@ class IndustryTargetRouteTests(unittest.TestCase):
         self.assertEqual(status, 200, body)
         self.assertEqual(body["data"]["total"], 1)
 
+    def test_fastapi_production_entrypoint_serves_industry_targets(self):
+        """The Railway ASGI entrypoint must register this route itself."""
+        from fastapi.testclient import TestClient
+        from backend.app import create_app
+
+        client = TestClient(create_app(self.storage),
+                            raise_server_exceptions=False)
+        response = client.get(
+            "/api/v1/industry-targets", params={"country": "US"})
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["data"]["total"], 2)
+        blog = next(item for item in body["data"]["industry_targets"]
+                    if item["target_id"] == self.blog_id)
+        self.assertEqual(blog["channels"][0]["source_url"],
+                         "https://blog.example/contact")
+
     def test_delete_industry_target_requires_session_and_deletes(self):
         status, body = dispatch(
             self.storage, "DELETE", f"/api/v1/industry-targets/{self.blog_id}",
