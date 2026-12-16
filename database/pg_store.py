@@ -39,6 +39,7 @@ from discovery.events import get_logger, log_event
 from discovery.models import utc_now_iso
 
 from database.auth_store import AuthStoreMixin
+from database.vault_store import VaultStoreMixin
 from database.schema_migrations import apply_pg_migrations
 from database.service import (
     EVENT_INGESTION_COMPLETED,
@@ -238,12 +239,13 @@ def _industry_target_from_row(row: dict) -> dict:
     return item
 
 
-class PostgresStorage(AuthStoreMixin):
+class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
     """PostgreSQL backend for the shared intelligence repository surface."""
 
     # psycopg uses ``%s`` placeholders (sqlite3 uses ``?``); the shared auth
     # SQL in database.auth_store is otherwise identical across both backends.
     _AUTH_PLACEHOLDER = "%s"
+    _is_postgres = True
 
     # Statement/network guard: production connections are created with a
     # finite statement_timeout so a single slow or client-aborted query can

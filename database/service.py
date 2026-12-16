@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 from crawler.urls import canonical_domain
 
 from database.auth_store import AuthStoreMixin
+from database.vault_store import VaultStoreMixin
 from database.schema import SCHEMA_VERSION, apply_migrations
 
 from discovery.events import (
@@ -476,7 +477,7 @@ def _merge_dict(existing, incoming) -> dict:
     return out
 
 
-class PersistenceService(AuthStoreMixin):
+class PersistenceService(VaultStoreMixin, AuthStoreMixin):
     """SQLite-backed storage boundary over produced intelligence."""
 
     def __init__(self, db_path: str, logger=None) -> None:

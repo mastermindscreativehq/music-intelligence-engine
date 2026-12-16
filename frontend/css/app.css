@@ -54,6 +54,10 @@ body {
 .badge-muted { color: var(--text-dim); }
 .badge-accent { color: var(--accent); border-color: var(--accent); }
 .badge-fail { color: var(--danger); border-color: var(--danger); }
+.vault-banner { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
+.request-dialog { background: var(--panel); color: var(--text); border: 1px solid var(--border); padding: 24px; max-width: 520px; }
+.request-dialog::backdrop { background: rgba(0,0,0,.65); }
+.admin-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 10px 0; border-top: 1px solid var(--border); }
 
 .account-area {
   display: flex;

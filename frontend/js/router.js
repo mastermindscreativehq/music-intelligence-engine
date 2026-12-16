@@ -47,6 +47,8 @@ export function startRouter(root, routes) {
       routes.outreachHistory(root);
     } else if (hash === "#/profile") {
       routes.profile(root);
+    } else if (hash === "#/admin") {
+      routes.admin(root);
     } else {
       routes.dashboard(root);
     }

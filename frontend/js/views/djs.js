@@ -11,6 +11,7 @@ import { chips, el } from "../dom.js";
 import { djHref } from "../router.js";
 import { stationLocation } from "./stationLocation.js";
 import { djStatusChip } from "./status.js";
+import { requestBanner } from "./discoveryRequest.js";
 
 const LIMIT_CHOICES = [25, 50, 100, 200];
 
@@ -152,6 +153,7 @@ export function renderDJsView(root) {
     resultsCard.replaceChildren(el("p", { class: "dim" }, "Loading…"));
     try {
       const data = await api.djs(state);
+      if (!root.querySelector(".vault-banner") && api.isLoggedIn()) root.prepend(requestBanner(data));
       if ((data.djs || []).length === 0) {
         resultsCard.replaceChildren(
           el("h2", {}, "DJs"), emptyState());

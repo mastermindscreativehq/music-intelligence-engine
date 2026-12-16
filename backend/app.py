@@ -326,6 +326,16 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
             raise Unauthorized("not logged in")
         return user
 
+    def _require_admin(request: Request) -> dict:
+        user = _require_session(request)
+        if not user.get("is_admin"):
+            raise PermissionError("admin access required")
+        return user
+
+    @app.exception_handler(PermissionError)
+    async def _forbidden(request: Request, exc: PermissionError):
+        return _json(403, error_body("forbidden", str(exc)))
+
     @app.post("/api/v1/auth/handoff")
     async def auth_handoff(request: Request):
         # Redeem the single-use code from the Google callback (see routes).
@@ -357,7 +367,11 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
         account = gp.connected_account(user["user_id"])
         return success_body({
             "user": {"user_id": user["user_id"], "email": user["email"],
-                     "name": user.get("name")},
+                     "name": user.get("name"), "is_admin": bool(user.get("is_admin")),
+                     "plan": user.get("plan", "free"),
+                     "station_limit": user.get("station_limit", 100),
+                     "dj_limit": user.get("dj_limit", 100),
+                     "industry_target_limit": user.get("industry_target_limit", 100)},
             "gmail_connected": account is not None,
             "gmail_email": (account.get("email") or user.get("email"))
             if account else None,
@@ -519,13 +533,25 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
 
     @app.get("/api/v1/industry-targets")
     def list_industry_targets(
+            request: Request,
             limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
             offset: int = Query(0, ge=0),
             category: str | None = None,
             country: str | None = None):
-        rows, total = storage.list_industry_targets(
-            category=category, country=country,
-            limit=limit, offset=offset)
+        user = _get_current_user(request)
+        if user is None:
+            rows, total = storage.list_industry_targets(
+                category=category, country=country, limit=limit, offset=offset)
+            targets = []
+            for row in rows:
+                item = dict(row)
+                channels = storage.get_industry_target_channels(row["target_id"])
+                item["channels"] = channels
+                item["channel_count"] = len(channels)
+                targets.append(item)
+            return success_body({"industry_targets": targets, "total": total,
+                                 "limit": limit, "offset": offset})
+        rows, total, vault_count = storage.vault_list("industry_targets", user, limit, offset, {"category": category, "country": country})
         targets = []
         for row in rows:
             item = dict(row)
@@ -538,6 +564,9 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
             "total": total,
             "limit": limit,
             "offset": offset,
+            "plan": (user or {}).get("plan", "free"),
+            "visible_limit": (user or {}).get("industry_target_limit", 100),
+            "has_more_in_vault": vault_count > 0,
         })
 
 
@@ -547,7 +576,7 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
         return success_body({"status": "ok", "schema_version": version})
 
     @app.get("/api/v1/stations")
-    def list_stations(limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
+    def list_stations(request: Request, limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
                       offset: int = Query(0, ge=0),
                       q: str | None = None,
                       status: str | None = None,
@@ -566,6 +595,33 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
         extra = {k: v for k, v in (("station_type", station_type), ("category", category),
                                    ("qualification_status", qualification_status),
                                    ("review_status", review_status)) if v is not None}
+        user = _get_current_user(request)
+        if user is None:
+            if status is None:
+                rows, total, dev_excluded, quarantined_excluded = storage.list_stations(
+                    limit=limit, offset=offset, q=q, status=None, genre=genre,
+                    format_filter=format, country=country,
+                    min_confidence=min_confidence, exclude_dev=True,
+                    exclude_quarantined=True, **extra)
+            else:
+                rows, total, dev_excluded, quarantined_excluded = storage.list_stations(
+                    limit=limit, offset=offset, q=q, status=status, genre=genre,
+                    format_filter=format, country=country,
+                    min_confidence=min_confidence, exclude_dev=True,
+                    exclude_quarantined=True, **extra)
+            return success_body({"stations": [station_summary(r) for r in rows],
+                                 "total": total, "limit": limit, "offset": offset,
+                                 "dev_fixtures_excluded": dev_excluded,
+                                 "quarantined_excluded": quarantined_excluded})
+        rows, total, vault_count = storage.vault_list("stations", user, limit, offset, {
+            "q": q, "genre": genre, "format": format, "country": country,
+            "station_type": station_type or category})
+        for row in rows:
+            row["visibility_tier"] = row.get("visibility_tier", "vault_only")
+        visible_limit = (user or {}).get("station_limit", 100)
+        if not (user and user.get("is_admin")):
+            rows = rows[:min(limit, visible_limit)]
+        return success_body({"stations": [station_summary(r) | {"visibility_tier": r.get("visibility_tier")} for r in rows], "total": total, "limit": limit, "offset": offset, "plan": (user or {}).get("plan", "free"), "visible_limit": visible_limit, "has_more_in_vault": vault_count > 0})
         if status is None:
             rows, total, dev_excluded, quarantined_excluded = storage.list_stations(
                 limit=limit, offset=offset, q=q, status=None, genre=genre,
@@ -1023,7 +1079,7 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
         return automation_auth_ok(request.headers.get("authorization"))
 
     @app.get("/api/v1/djs")
-    def list_djs(limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
+    def list_djs(request: Request, limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
                  offset: int = Query(0, ge=0),
                  q: str | None = None,
                  genre: str | None = None,
@@ -1039,6 +1095,26 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
                  source: str | None = None,
                  sort: str | None = Query(None, pattern="^(name|station|discovered)$"),
                  order: str | None = Query(None, pattern="^(asc|desc)$")):
+        user = _get_current_user(request)
+        if user is None:
+            try:
+                rows, total, dev_excluded, rejected_excluded = dj_service.list_djs(
+                    storage, limit=limit, offset=offset, q=q, genre=genre,
+                    country=country, location=location, station=station,
+                    dj_type=dj_type, platform=platform, has_contact=has_contact,
+                    affiliation=affiliation, verification_status=verification_status,
+                    review_status=review_status, source=source, sort=sort,
+                    order=order, exclude_dev=True, exclude_rejected=True)
+            except ValueError as exc:
+                return _json(400, error_body("invalid_filter", str(exc)))
+            return success_body({"djs": [dj_summary(r) for r in rows],
+                                 "total": total, "limit": limit, "offset": offset,
+                                 "dev_fixtures_excluded": dev_excluded,
+                                 "rejected_excluded": rejected_excluded})
+        rows, total, vault_count = storage.vault_list("djs", user, limit, offset, {"q": q, "genre": genre, "country": country})
+        visible_limit = (user or {}).get("dj_limit", 100)
+        rows = rows if user and user.get("is_admin") else rows[:min(limit, visible_limit)]
+        return success_body({"djs": [dj_summary(r) | {"visibility_tier": r.get("visibility_tier", "vault_only")} for r in rows], "total": total, "limit": limit, "offset": offset, "plan": (user or {}).get("plan", "free"), "visible_limit": visible_limit, "has_more_in_vault": vault_count > 0})
         try:
             rows, total, dev_excluded, rejected_excluded = dj_service.list_djs(
                 storage, limit=limit, offset=offset, q=q, genre=genre,
@@ -1129,6 +1205,12 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
                 "unauthorized",
                 "an Authorization: Bearer token matching MIE_AUTOMATION_TOKEN "
                 "is required for automation endpoints"))
+        user = _get_current_user(request)
+        # Preserve the existing automation-token workflow for schedulers that
+        # do not have a browser session; any session-bound caller must be an
+        # admin so the endpoint cannot be used by a signed-in free user.
+        if user is not None and not user.get("is_admin"):
+            return _json(403, error_body("forbidden", "admin access required"))
         from discovery.jobs import prepare_discovery_job
         from discovery.models import utc_now_iso
         import uuid
@@ -1149,6 +1231,64 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
             "status": "queued",
             "started_at": started_at,
         }))
+
+    @app.post("/api/v1/discovery-requests", status_code=201)
+    async def create_discovery_request(request: Request):
+        user = _require_session(request)
+        payload = await _json_request(request)
+        category = str(payload.get("category") or "").strip()
+        if not category:
+            return _json(400, error_body("bad_request", "category is required"))
+        return _json(201, success_body(storage.create_discovery_request(user, {
+            "category": category, "genre": payload.get("genre"),
+            "region": payload.get("region"), "notes": payload.get("notes")})))
+
+    @app.get("/api/v1/discovery-requests")
+    def list_discovery_requests(request: Request):
+        return success_body({"requests": storage.list_discovery_requests(_require_session(request))})
+
+    @app.patch("/api/v1/discovery-requests/{request_id}")
+    async def update_discovery_request(request_id: str, request: Request):
+        _require_admin(request)
+        payload = await _json_request(request)
+        if payload.get("status") not in (None, "approved", "fulfilled", "declined"):
+            return _json(400, error_body("bad_request", "invalid request status"))
+        row = storage.update_discovery_request(request_id, payload)
+        if not row:
+            return _json(404, error_body("request_not_found", "unknown discovery request"))
+        return success_body(row)
+
+    @app.get("/api/v1/admin/users")
+    def admin_users(request: Request):
+        _require_admin(request)
+        return success_body({"users": storage.vault_users()})
+
+    @app.patch("/api/v1/admin/users/{user_id}")
+    async def admin_update_user(user_id: str, request: Request):
+        _require_admin(request)
+        payload = await _json_request(request)
+        if payload.get("plan") not in (None, "free", "pro", "label"):
+            return _json(400, error_body("bad_request", "plan must be free, pro, or label"))
+        for key in ("station_limit", "dj_limit", "industry_target_limit"):
+            if key in payload and (not isinstance(payload[key], int) or payload[key] < 0):
+                return _json(400, error_body("bad_request", f"{key} must be a non-negative integer"))
+        return success_body({"user": storage.vault_update_user(user_id, payload)})
+
+    @app.post("/api/v1/admin/vault/release")
+    async def admin_vault_release(request: Request):
+        _require_admin(request)
+        payload = await _json_request(request)
+        category = payload.get("category")
+        target_ids = payload.get("target_ids")
+        tier = payload.get("visibility_tier")
+        if category not in ("stations", "djs", "industry_targets") or not isinstance(target_ids, list) or not target_ids:
+            return _json(400, error_body("bad_request", "category and target_ids are required"))
+        if tier not in (None, "vault_only", "free_pool", "pro_pool"):
+            return _json(400, error_body("bad_request", "invalid visibility tier"))
+        if tier == "free_pool" and len(target_ids) > 100 and not payload.get("force"):
+            return _json(409, error_body("starter_cap_exceeded", "free_pool release exceeds the 100-record starter cap; set force=true"))
+        count = storage.vault_release(category, target_ids, tier, payload.get("assigned_user_id"))
+        return success_body({"updated": count, "category": category, "target_ids": target_ids})
 
     @app.get("/api/v1/discovery/jobs/{run_id}")
     def get_discovery_job(run_id: str, request: Request):

@@ -63,11 +63,15 @@ class AuthStoreMixin:
         ph = self._AUTH_PLACEHOLDER
         self._auth_write(
             "INSERT INTO users "
-            "(user_id, email, name, created_at, updated_at) "
-            f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}) "
+            "(user_id, email, name, created_at, updated_at, is_admin, plan) "
+            f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, "
+            f"CASE WHEN LOWER({ph}) = 'mastermindscreativehq@gmail.com' "
+            f"THEN 1 ELSE 0 END, CASE WHEN LOWER({ph}) = "
+            "'mastermindscreativehq@gmail.com' THEN 'label' ELSE 'free' END) "
             "ON CONFLICT DO NOTHING",
             (user["user_id"], user["email"], user.get("name"),
-             user["created_at"], user["updated_at"]),
+             user["created_at"], user["updated_at"], user["email"],
+             user["email"]),
         )
 
     def auth_get_user_by_email(self, email: str):

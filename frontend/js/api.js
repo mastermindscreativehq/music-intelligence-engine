@@ -409,6 +409,13 @@ export const api = {
   deleteDj: (id) =>
     send(API_BASE_URL + `/api/v1/djs/${encodeURIComponent(id)}`,
       { method: "DELETE" }),
+  createDiscoveryRequest: (payload) => send(API_BASE_URL + "/api/v1/discovery-requests", { method: "POST", body: JSON.stringify(payload), headers: { "Content-Type": "application/json" } }),
+  discoveryRequests: () => request(API_BASE_URL + "/api/v1/discovery-requests"),
+  updateDiscoveryRequest: (id, payload) => send(API_BASE_URL + `/api/v1/discovery-requests/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload), headers: { "Content-Type": "application/json" } }),
+  adminUsers: () => request(API_BASE_URL + "/api/v1/admin/users"),
+  updateAdminUser: (id, payload) => send(API_BASE_URL + `/api/v1/admin/users/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload), headers: { "Content-Type": "application/json" } }),
+  releaseVault: (payload) => send(API_BASE_URL + "/api/v1/admin/vault/release", { method: "POST", body: JSON.stringify(payload), headers: { "Content-Type": "application/json" } }),
+  launchDiscovery: (payload) => send(API_BASE_URL + "/api/v1/discovery/jobs", { method: "POST", body: JSON.stringify(payload), headers: { "Content-Type": "application/json" } }),
   setAuthToken,
   adoptAuthFromUrl,
   redeemAuthHandoff,

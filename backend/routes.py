@@ -242,6 +242,17 @@ ROUTE_TABLE = (
     # provider and never writes; see discovery.audit.
     ("GET", re.compile(r"^/api/v1/discovery/audit$"),
      "/api/v1/discovery/audit", ()),
+    ("POST", re.compile(r"^/api/v1/discovery-requests$"),
+     "/api/v1/discovery-requests", ()),
+    ("GET", re.compile(r"^/api/v1/discovery-requests$"),
+     "/api/v1/discovery-requests", ()),
+    ("PATCH", re.compile(r"^/api/v1/discovery-requests/(?P<request_id>[^/]+)$"),
+     "/api/v1/discovery-requests/{request_id}", ()),
+    ("GET", re.compile(r"^/api/v1/admin/users$"), "/api/v1/admin/users", ()),
+    ("PATCH", re.compile(r"^/api/v1/admin/users/(?P<user_id>[^/]+)$"),
+     "/api/v1/admin/users/{user_id}", ()),
+    ("POST", re.compile(r"^/api/v1/admin/vault/release$"),
+     "/api/v1/admin/vault/release", ()),
 )
 
 
@@ -372,6 +383,10 @@ def _get_current_user(service, headers):
 
 class Unauthorized(Exception):
     """No valid session token on a personal-data route; a 401 envelope."""
+
+
+class Forbidden(Exception):
+    """Authenticated user lacks the required admin role."""
 
 
 def _require_session(service, headers):
@@ -646,6 +661,8 @@ def dispatch(service, method: str, path: str, params: dict,
         except Unauthorized as exc:
             # Personal-data routes fail closed without a valid session token.
             return 401, error_body("unauthorized", str(exc))
+        except Forbidden as exc:
+            return 403, error_body("forbidden", str(exc))
         except StationNotFound as exc:
             return 404, error_body("station_not_found", str(exc))
         except RunNotFound as exc:
@@ -1167,6 +1184,62 @@ def _handle(service, method: str, match: re.Match, params: dict,
         return 200, success_body(payload)
 
     # -- Phase 11: automation discovery jobs ----------------------------------
+    if path == "/api/v1/discovery-requests":
+        user = _require_session(service, headers)
+        if method == "POST":
+            payload = _parse_json_body(body)
+            category = str(payload.get("category") or "").strip()
+            if not category:
+                raise ValueError("category is required")
+            return 201, success_body(service.create_discovery_request(user, {
+                "category": category, "genre": payload.get("genre"),
+                "region": payload.get("region"), "notes": payload.get("notes")}))
+        if method == "GET":
+            return 200, success_body({"requests": service.list_discovery_requests(user)})
+
+    if path.startswith("/api/v1/discovery-requests/") and method == "PATCH":
+        user = _get_current_user(service, headers)
+        if user is not None and not user.get("is_admin"):
+            raise Forbidden("admin access required")
+        request_id = match.group("request_id")
+        payload = _parse_json_body(body)
+        if payload.get("status") not in (None, "approved", "fulfilled", "declined"):
+            raise ValueError("invalid request status")
+        row = service.update_discovery_request(request_id, payload)
+        if not row:
+            raise ValueError("unknown discovery request")
+        return 200, success_body(row)
+
+    if path == "/api/v1/admin/users" and method == "GET":
+        user = _get_current_user(service, headers)
+        if user is not None and not user.get("is_admin"):
+            raise Forbidden("admin access required")
+        return 200, success_body({"users": service.vault_users()})
+
+    if path.startswith("/api/v1/admin/users/") and method == "PATCH":
+        user = _require_session(service, headers)
+        if not user.get("is_admin"):
+            raise Forbidden("admin access required")
+        payload = _parse_json_body(body)
+        if payload.get("plan") not in (None, "free", "pro", "label"):
+            raise ValueError("plan must be free, pro, or label")
+        return 200, success_body({"user": service.vault_update_user(
+            match.group("user_id"), payload)})
+
+    if path == "/api/v1/admin/vault/release" and method == "POST":
+        user = _require_session(service, headers)
+        if not user.get("is_admin"):
+            raise Forbidden("admin access required")
+        payload = _parse_json_body(body)
+        category, ids, tier = payload.get("category"), payload.get("target_ids"), payload.get("visibility_tier")
+        if category not in ("stations", "djs", "industry_targets") or not isinstance(ids, list) or not ids:
+            raise ValueError("category and target_ids are required")
+        if tier not in (None, "vault_only", "free_pool", "pro_pool"):
+            raise ValueError("invalid visibility tier")
+        return 200, success_body({"updated": service.vault_release(
+            category, ids, tier, payload.get("assigned_user_id")),
+            "category": category, "target_ids": ids})
+
     if path == "/api/v1/discovery/jobs":
         if method != "POST":
             return 405, error_body("method_not_allowed", "jobs requires POST")
@@ -1175,6 +1248,9 @@ def _handle(service, method: str, match: re.Match, params: dict,
                 "unauthorized",
                 "an Authorization: Bearer token matching MIE_AUTOMATION_TOKEN "
                 "is required for automation endpoints")
+        user = _get_current_user(service, headers)
+        if user is not None and not user.get("is_admin"):
+            raise Forbidden("admin access required")
         from discovery.djs.http_provider import (
             DiscoveryProviderNotConfigured,
         )

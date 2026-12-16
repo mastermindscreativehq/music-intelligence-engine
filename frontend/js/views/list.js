@@ -10,6 +10,7 @@ import { api, ApiError } from "../api.js";
 import { chips, el } from "../dom.js";
 import { stationHref } from "../router.js";
 import { stationLocation } from "./stationLocation.js";
+import { requestBanner } from "./discoveryRequest.js";
 
 const LIMIT_CHOICES = [25, 50, 100, 200];
 
@@ -143,7 +144,8 @@ export function renderListView(root) {
             el("th", {}, "open"))),
           el("tbody", {},
             (data.stations || []).map((station) => resultRow(station)))),
-        pagination(data));
+         pagination(data));
+      if (!root.querySelector(".vault-banner") && api.isLoggedIn()) root.prepend(requestBanner(data));
     } catch (error) {
       resultsCard.replaceChildren(el("h2", {}, "Stations"), errorBanner(error));
     }

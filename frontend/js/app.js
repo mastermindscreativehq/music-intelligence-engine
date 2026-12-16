@@ -19,6 +19,7 @@ import { renderProfileView } from "./views/profile.js";
 import { requiresAuth } from "./views/gate.js";
 import { renderStationView, teardownStationView } from "./views/station.js";
 import { renderTracksView } from "./views/tracks.js";
+import { renderAdminView } from "./views/admin.js";
 
 const viewRoot = document.getElementById("view");
 const basketCount = document.getElementById("basket-count");
@@ -36,6 +37,11 @@ function syncChrome() {
   for (const node of authOnlyNodes) {
     node.classList.toggle("nav-hidden", !authed);
   }
+  const admin = document.querySelector("[data-admin]");
+  if (admin) admin.classList.add("nav-hidden");
+  if (authed) api.me().then((data) => {
+    if (admin) admin.classList.toggle("nav-hidden", !data.user?.is_admin);
+  }).catch(() => {});
 }
 
 const basket = new Basket(window.sessionStorage);
@@ -146,5 +152,9 @@ startRouter(viewRoot, {
   profile(root) {
     teardownStationView();
     renderProfileView(root);
+  },
+  admin(root) {
+    teardownStationView();
+    renderAdminView(root);
   },
 });

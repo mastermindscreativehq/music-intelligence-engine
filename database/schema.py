@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 MIGRATIONS: list[tuple[int, str]] = [
     (1, """
@@ -642,6 +642,54 @@ CREATE TABLE IF NOT EXISTS industry_target_channels (
 CREATE INDEX IF NOT EXISTS idx_industry_target_channels_target
     ON industry_target_channels(target_id);
 """),
+    (19, """
+CREATE TABLE IF NOT EXISTS users (
+    user_id TEXT PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    name TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_login_at TEXT
+);
+CREATE TABLE IF NOT EXISTS stations (
+    identity_key TEXT PRIMARY KEY,
+    name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS djs (
+    dj_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL
+);
+ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN plan TEXT NOT NULL DEFAULT 'free' CHECK (plan IN ('free','pro','label'));
+ALTER TABLE users ADD COLUMN station_limit INTEGER NOT NULL DEFAULT 100;
+ALTER TABLE users ADD COLUMN dj_limit INTEGER NOT NULL DEFAULT 100;
+ALTER TABLE users ADD COLUMN industry_target_limit INTEGER NOT NULL DEFAULT 100;
+ALTER TABLE stations ADD COLUMN visibility_tier TEXT NOT NULL DEFAULT 'vault_only' CHECK (visibility_tier IN ('vault_only','free_pool','pro_pool'));
+ALTER TABLE stations ADD COLUMN assigned_user_id TEXT;
+ALTER TABLE djs ADD COLUMN visibility_tier TEXT NOT NULL DEFAULT 'vault_only' CHECK (visibility_tier IN ('vault_only','free_pool','pro_pool'));
+ALTER TABLE djs ADD COLUMN assigned_user_id TEXT;
+ALTER TABLE industry_targets ADD COLUMN visibility_tier TEXT NOT NULL DEFAULT 'vault_only' CHECK (visibility_tier IN ('vault_only','free_pool','pro_pool'));
+ALTER TABLE industry_targets ADD COLUMN assigned_user_id TEXT;
+UPDATE stations SET visibility_tier='free_pool' WHERE rowid IN (SELECT rowid FROM stations ORDER BY rowid LIMIT 100);
+UPDATE djs SET visibility_tier='free_pool' WHERE rowid IN (SELECT rowid FROM djs ORDER BY rowid LIMIT 100);
+UPDATE industry_targets SET visibility_tier='free_pool' WHERE rowid IN (SELECT rowid FROM industry_targets ORDER BY rowid LIMIT 100);
+UPDATE users SET is_admin=1, plan='label' WHERE LOWER(email)='mastermindscreativehq@gmail.com';
+CREATE TABLE IF NOT EXISTS discovery_requests (
+    request_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    user_email TEXT NOT NULL,
+    category TEXT NOT NULL,
+    genre TEXT,
+    region TEXT,
+    notes TEXT,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','fulfilled','declined')),
+    admin_notes TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_discovery_requests_user ON discovery_requests(user_id);
+CREATE INDEX IF NOT EXISTS idx_discovery_requests_status ON discovery_requests(status);
+"""),
 ]
 
 
@@ -681,4 +729,13 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
         if version <= current:
             continue
         _apply_one_migration(conn, version, sql)
+    # Environment-provided admins are applied after DDL because SQLite SQL
+    # cannot portably read process environment variables.
+    admins = {"mastermindscreativehq@gmail.com"}
+    import os
+    admins.update(email.strip().lower() for email in os.environ.get("MIE_ADMIN_EMAILS", "").split(",") if email.strip())
+    if admins:
+        marks = ",".join("?" for _ in admins)
+        conn.execute(f"UPDATE users SET is_admin=1, plan='label' WHERE LOWER(email) IN ({marks})", tuple(admins))
+        conn.commit()
     return conn.execute("PRAGMA user_version").fetchone()[0]

@@ -3,6 +3,7 @@
 import { api, ApiError } from "../api.js";
 import { el } from "../dom.js";
 import { openOutreachModal } from "./outreachModal.js";
+import { requestBanner } from "./discoveryRequest.js";
 
 const CATEGORIES = [
   ["", "all"],
@@ -114,6 +115,7 @@ export function renderIndustryTargetsView(root) {
     try {
       const data = await api.industryTargets({ category, country: "US", limit: 200 });
       const targets = data.industry_targets || [];
+      if (!root.querySelector(".vault-banner") && api.isLoggedIn()) root.prepend(requestBanner(data));
       content.replaceChildren(
         el("p", { class: "dim" }, `${data.total || 0} US targets found`),
         ...(targets.length
