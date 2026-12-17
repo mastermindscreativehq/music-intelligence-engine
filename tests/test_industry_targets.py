@@ -9,6 +9,12 @@ import unittest
 from unittest import mock
 
 from backend.routes import dispatch
+from tests.entitlement_helpers import as_operator, make_user, operator_headers
+
+# Directory reads are entitlement-scoped (auth.entitlements). These tests
+# exercise data behaviour, so calls without explicit headers run as the
+# admin operator; explicit headers (anonymous checks) are kept as written.
+dispatch = as_operator(dispatch)
 from database.service import PersistenceService
 from crawler.http import FetchResult
 from discovery.industry_targets.jobs import run_industry_target_job
@@ -251,7 +257,8 @@ class IndustryTargetRouteTests(unittest.TestCase):
         from backend.app import create_app
 
         client = TestClient(create_app(self.storage),
-                            raise_server_exceptions=False)
+                            raise_server_exceptions=False,
+                            headers=operator_headers(self.storage))
         response = client.get(
             "/api/v1/industry-targets", params={"country": "US"})
         self.assertEqual(response.status_code, 200, response.text)
@@ -263,16 +270,25 @@ class IndustryTargetRouteTests(unittest.TestCase):
         self.assertEqual(blog["channels"][0]["source_url"],
                          "https://blog.example/contact")
 
-    def test_delete_industry_target_requires_session_and_deletes(self):
+    def test_delete_industry_target_is_admin_only_and_deletes(self):
         status, body = dispatch(
             self.storage, "DELETE", f"/api/v1/industry-targets/{self.blog_id}",
             {}, headers={})
         self.assertEqual(status, 401, body)
 
-        with mock.patch("backend.routes._require_session", return_value={}):
-            status, body = dispatch(
-                self.storage, "DELETE",
-                f"/api/v1/industry-targets/{self.blog_id}", {}, headers={})
+        # Phase 0: a signed-in non-admin may not delete shared records.
+        _user, starter = make_user(self.storage, "starter@targets.org")
+        status, body = dispatch(
+            self.storage, "DELETE",
+            f"/api/v1/industry-targets/{self.blog_id}", {}, headers=starter)
+        self.assertEqual(status, 403, body)
+        self.assertEqual(len(self.storage.get_industry_target_channels(
+            self.blog_id)), 1)
+
+        status, body = dispatch(
+            self.storage, "DELETE",
+            f"/api/v1/industry-targets/{self.blog_id}", {},
+            headers=operator_headers(self.storage))
         self.assertEqual(status, 200, body)
         self.assertEqual(body["data"]["target_id"], self.blog_id)
         self.assertEqual(self.storage.get_industry_target_channels(self.blog_id), [])
@@ -290,6 +306,10 @@ class IndustryTargetRouteTests(unittest.TestCase):
             "subject": "New music for consideration",
             "message": "Please consider this release.",
         }
+        # The caller is a Starter: the target must be in their pool for the
+        # server to resolve its contact (see test_entitlements_matrix).
+        self.storage.vault_release("industry_targets", [self.blog_id],
+                                   "free_pool")
         with mock.patch("backend.routes._require_session",
                         return_value={"user_id": "user_test"}):
             status, body = dispatch(

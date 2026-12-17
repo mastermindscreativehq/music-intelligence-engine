@@ -100,6 +100,9 @@ from outreach.providers import provider_descriptors
 
 from djs import service as dj_service
 
+from auth import entitlements
+from backend import entitled_reads
+
 MAX_LIMIT = 200
 DEFAULT_LIMIT = 50
 
@@ -328,9 +331,20 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
 
     def _require_admin(request: Request) -> dict:
         user = _require_session(request)
-        if not user.get("is_admin"):
+        if not entitlements.is_admin(user):
             raise PermissionError("admin access required")
         return user
+
+    def _require_visible_station(request: Request, key: str) -> dict:
+        """Per-record station read gate (auth.entitlements.can_view).
+
+        Signed out -> 401. A station outside the caller's plan pool (vault,
+        another user's assignment) is indistinguishable from one that does
+        not exist -> 404."""
+        user = _require_session(request)
+        if not entitlements.can_view(storage, user, "stations", key):
+            raise StationNotFound(f"unknown station {key!r}")
+        return _require_station(key)
 
     @app.exception_handler(PermissionError)
     async def _forbidden(request: Request, exc: PermissionError):
@@ -538,36 +552,11 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
             offset: int = Query(0, ge=0),
             category: str | None = None,
             country: str | None = None):
-        user = _get_current_user(request)
-        if user is None:
-            rows, total = storage.list_industry_targets(
-                category=category, country=country, limit=limit, offset=offset)
-            targets = []
-            for row in rows:
-                item = dict(row)
-                channels = storage.get_industry_target_channels(row["target_id"])
-                item["channels"] = channels
-                item["channel_count"] = len(channels)
-                targets.append(item)
-            return success_body({"industry_targets": targets, "total": total,
-                                 "limit": limit, "offset": offset})
-        rows, total, vault_count = storage.vault_list("industry_targets", user, limit, offset, {"category": category, "country": country})
-        targets = []
-        for row in rows:
-            item = dict(row)
-            channels = storage.get_industry_target_channels(row["target_id"])
-            item["channels"] = channels
-            item["channel_count"] = len(channels)
-            targets.append(item)
-        return success_body({
-            "industry_targets": targets,
-            "total": total,
-            "limit": limit,
-            "offset": offset,
-            "plan": (user or {}).get("plan", "free"),
-            "visible_limit": (user or {}).get("industry_target_limit", 100),
-            "has_more_in_vault": vault_count > 0,
-        })
+        # Entitlement-scoped (auth.entitlements): signed-out callers get the
+        # contact-free free-pool teaser, signed-in callers their plan pool.
+        return success_body(entitled_reads.industry_targets_page(
+            storage, _get_current_user(request), limit=limit, offset=offset,
+            category=category, country=country))
 
 
     @app.get("/api/v1/health")
@@ -589,70 +578,26 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
                       category: str | None = None,
                       qualification_status: str | None = None,
                       review_status: str | None = None):
-        # Forward the qualification/type filters only when they are set. The
-        # SQLite service does not implement them, so an unfiltered request must
-        # not pass them at all (it previously failed with TypeError on every call).
-        extra = {k: v for k, v in (("station_type", station_type), ("category", category),
-                                   ("qualification_status", qualification_status),
-                                   ("review_status", review_status)) if v is not None}
-        user = _get_current_user(request)
-        if user is None:
-            if status is None:
-                rows, total, dev_excluded, quarantined_excluded = storage.list_stations(
-                    limit=limit, offset=offset, q=q, status=None, genre=genre,
-                    format_filter=format, country=country,
-                    min_confidence=min_confidence, exclude_dev=True,
-                    exclude_quarantined=True, **extra)
-            else:
-                rows, total, dev_excluded, quarantined_excluded = storage.list_stations(
-                    limit=limit, offset=offset, q=q, status=status, genre=genre,
-                    format_filter=format, country=country,
-                    min_confidence=min_confidence, exclude_dev=True,
-                    exclude_quarantined=True, **extra)
-            return success_body({"stations": [station_summary(r) for r in rows],
-                                 "total": total, "limit": limit, "offset": offset,
-                                 "dev_fixtures_excluded": dev_excluded,
-                                 "quarantined_excluded": quarantined_excluded})
-        rows, total, vault_count = storage.vault_list("stations", user, limit, offset, {
-            "q": q, "genre": genre, "format": format, "country": country,
-            "station_type": station_type or category})
-        for row in rows:
-            row["visibility_tier"] = row.get("visibility_tier", "vault_only")
-        visible_limit = (user or {}).get("station_limit", 100)
-        if not (user and user.get("is_admin")):
-            rows = rows[:min(limit, visible_limit)]
-        return success_body({"stations": [station_summary(r) | {"visibility_tier": r.get("visibility_tier")} for r in rows], "total": total, "limit": limit, "offset": offset, "plan": (user or {}).get("plan", "free"), "visible_limit": visible_limit, "has_more_in_vault": vault_count > 0})
-        if status is None:
-            rows, total, dev_excluded, quarantined_excluded = storage.list_stations(
-                limit=limit, offset=offset, q=q, status=None, genre=genre,
-                format_filter=format, country=country,
-                min_confidence=min_confidence, exclude_dev=True,
-                exclude_quarantined=True,
-                **extra)
-        else:
-            # A status filter refines the SAME normal listing and must never
-            # re-admit dev fixtures or quarantined rows.
-            rows, total, dev_excluded, quarantined_excluded = storage.list_stations(
-                limit=limit, offset=offset, q=q, status=status, genre=genre,
-                format_filter=format, country=country,
-                min_confidence=min_confidence, exclude_dev=True,
-                exclude_quarantined=True,
-                **extra)
-        return success_body({
-            "stations": [station_summary(r) for r in rows],
-            "total": total, "limit": limit, "offset": offset,
-            "dev_fixtures_excluded": dev_excluded,
-            "quarantined_excluded": quarantined_excluded,
-        })
+        # One entitlement-scoped, quality-aware listing for every caller
+        # (auth.entitlements via backend.entitled_reads). Dev fixtures,
+        # quarantined and excluded rows stay hidden; a status filter refines
+        # the same listing and never re-admits them.
+        return success_body(entitled_reads.stations_page(
+            storage, _get_current_user(request), limit=limit, offset=offset,
+            q=q, status=status, genre=genre, format_filter=format,
+            country=country, min_confidence=min_confidence,
+            station_type=station_type, category=category,
+            qualification_status=qualification_status,
+            review_status=review_status))
 
     @app.get("/api/v1/stations/{key}")
-    def get_station(key: str):
-        row = _require_station(key)
+    def get_station(key: str, request: Request):
+        row = _require_visible_station(request, key)
         return success_body(station_detail(row))
 
     @app.get("/api/v1/stations/{key}/intelligence")
-    def get_intelligence(key: str):
-        row = _require_station(key)
+    def get_intelligence(key: str, request: Request):
+        row = _require_visible_station(request, key)
         return success_body(intelligence_payload(
             station=row,
             emails=storage.get_station_emails(key),
@@ -663,8 +608,8 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
         ))
 
     @app.get("/api/v1/stations/{key}/contacts")
-    def get_contacts(key: str):
-        row = _require_station(key)
+    def get_contacts(key: str, request: Request):
+        row = _require_visible_station(request, key)
         return success_body(contacts_payload(
             station=row,
             contacts=storage.get_station_contacts(key),
@@ -721,8 +666,8 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
         return success_body(station_detail(_require_station(key)))
 
     @app.get("/api/v1/stations/{key}/verification")
-    def get_verification(key: str):
-        _require_station(key)
+    def get_verification(key: str, request: Request):
+        _require_visible_station(request, key)
         report = storage.get_verification(key)
         return success_body({"verification": report})
 
@@ -901,11 +846,12 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
             has_contact=has_contact,
             has_route=has_route,
             outreach_status=outreach_status, sort=sort_by,
-            order=order_by)
+            order=order_by, visibility=entitlements.scope_for(user))
         return success_body(payload)
 
     @app.get("/api/v1/stations/{key}/submission")
-    def get_submission(key: str):
+    def get_submission(key: str, request: Request):
+        _require_visible_station(request, key)
         view = submission_service.station_submission(storage, key)
         last_checks = submission_service.last_checks_by_target(
             storage.get_link_checks(key, limit=50))
@@ -914,17 +860,18 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
 
     @app.post("/api/v1/stations/{key}/submission/checks")
     def run_submission_checks(key: str, request: Request):
-        # Triggers outbound fetches and writes check rows: operator only.
-        _require_session(request)
-        _require_station(key)
+        # Triggers outbound fetches and writes check rows: operator only, and
+        # only for a station inside the caller's entitlement scope.
+        _require_visible_station(request, key)
         summary = submission_service.run_link_checks(
             storage, link_fetcher, key, allow_private=allow_private)
         return success_body(summary)
 
     @app.get("/api/v1/stations/{key}/submission/checks")
     def submission_check_history(
-            key: str,
+            key: str, request: Request,
             limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT)):
+        _require_visible_station(request, key)
         history = submission_service.link_history(storage, key,
                                                   limit=limit)
         return success_body(history)
@@ -941,6 +888,7 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
     async def create_outreach(request: Request):
         user = _require_session(request)
         payload = await _json_request(request)
+        entitled_reads.guard_outreach_recipient(storage, user, payload)
         record = outreach_service.create_outreach(
             storage, payload=payload, owner_user_id=user["user_id"])
         return success_body(record)
@@ -1095,42 +1043,18 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
                  source: str | None = None,
                  sort: str | None = Query(None, pattern="^(name|station|discovered)$"),
                  order: str | None = Query(None, pattern="^(asc|desc)$")):
-        user = _get_current_user(request)
-        if user is None:
-            try:
-                rows, total, dev_excluded, rejected_excluded = dj_service.list_djs(
-                    storage, limit=limit, offset=offset, q=q, genre=genre,
-                    country=country, location=location, station=station,
-                    dj_type=dj_type, platform=platform, has_contact=has_contact,
-                    affiliation=affiliation, verification_status=verification_status,
-                    review_status=review_status, source=source, sort=sort,
-                    order=order, exclude_dev=True, exclude_rejected=True)
-            except ValueError as exc:
-                return _json(400, error_body("invalid_filter", str(exc)))
-            return success_body({"djs": [dj_summary(r) for r in rows],
-                                 "total": total, "limit": limit, "offset": offset,
-                                 "dev_fixtures_excluded": dev_excluded,
-                                 "rejected_excluded": rejected_excluded})
-        rows, total, vault_count = storage.vault_list("djs", user, limit, offset, {"q": q, "genre": genre, "country": country})
-        visible_limit = (user or {}).get("dj_limit", 100)
-        rows = rows if user and user.get("is_admin") else rows[:min(limit, visible_limit)]
-        return success_body({"djs": [dj_summary(r) | {"visibility_tier": r.get("visibility_tier", "vault_only")} for r in rows], "total": total, "limit": limit, "offset": offset, "plan": (user or {}).get("plan", "free"), "visible_limit": visible_limit, "has_more_in_vault": vault_count > 0})
         try:
-            rows, total, dev_excluded, rejected_excluded = dj_service.list_djs(
-                storage, limit=limit, offset=offset, q=q, genre=genre,
-                country=country, location=location, station=station,
-                dj_type=dj_type, platform=platform, has_contact=has_contact,
-                affiliation=affiliation, verification_status=verification_status,
-                review_status=review_status, source=source,
-                sort=sort, order=order, exclude_dev=True,
-                exclude_rejected=True)
+            return success_body(entitled_reads.djs_page(
+                storage, _get_current_user(request), limit=limit,
+                offset=offset, q=q, genre=genre, country=country,
+                location=location, station=station, dj_type=dj_type,
+                platform=platform, has_contact=has_contact,
+                affiliation=affiliation,
+                verification_status=verification_status,
+                review_status=review_status, source=source, sort=sort,
+                order=order))
         except ValueError as exc:
             return _json(400, error_body("invalid_filter", str(exc)))
-        return success_body({"djs": [dj_summary(r) for r in rows],
-                             "total": total, "limit": limit,
-                             "offset": offset,
-                             "dev_fixtures_excluded": dev_excluded,
-                             "rejected_excluded": rejected_excluded})
 
     @app.post("/api/v1/djs", status_code=201)
     async def create_dj(request: Request):
@@ -1313,7 +1237,10 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
         return success_body(build_discovery_audit(storage))
 
     @app.get("/api/v1/djs/{dj_id}")
-    def get_dj(dj_id: str):
+    def get_dj(dj_id: str, request: Request):
+        user = _require_session(request)
+        if not entitlements.can_view(storage, user, "djs", dj_id):
+            raise DjNotFound(f"unknown dj {dj_id!r}")
         detail = dj_service.dj_detail(storage, dj_id)
         if detail is None:
             raise DjNotFound(f"unknown dj {dj_id!r}")
@@ -1321,8 +1248,9 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
 
     @app.delete("/api/v1/djs/{dj_id}")
     def delete_dj(dj_id: str, request: Request):
-        # Removing a shared DJ record is an operator action: session first.
-        _require_session(request)
+        # DJ records are shared directory data: deleting one is admin-only
+        # (401 signed out, 403 for every non-admin plan).
+        _require_admin(request)
         if dj_service.dj_detail(storage, dj_id) is None:
             raise DjNotFound(f"unknown dj {dj_id!r}")
         storage.delete_dj(dj_id)

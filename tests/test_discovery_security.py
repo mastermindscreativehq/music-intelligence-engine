@@ -81,9 +81,16 @@ class _Base(unittest.TestCase):
         self.repo.close()
         self._tmp.cleanup()
 
-    def _session_headers(self) -> dict:
+    def _session_headers(self, *, admin: bool = False) -> dict:
+        # A Starter session by default; ``admin=True`` for the admin-only
+        # actions (shared-record deletes) and unrestricted directory reads.
         svc = AuthService(self.repo)
-        user = svc.create_user("operator@audit.example.org", "Operator")
+        email = ("admin@audit.example.org" if admin
+                 else "operator@audit.example.org")
+        user = svc.create_user(email, "Operator")
+        if admin:
+            self.repo.vault_update_user(user["user_id"],
+                                        {"is_admin": True, "plan": "label"})
         session = svc.create_session(user["user_id"])
         return {"Authorization": f"Bearer {session['session_token']}"}
 
@@ -192,17 +199,38 @@ class StdlibDjWriteTests(_Base):
         self.assertEqual(status, 401)
         self.assertIsNotNone(dj_service.dj_detail(self.repo, dj_id))
 
-    def test_delete_dj_with_session_succeeds(self):
+    def test_delete_dj_with_non_admin_session_is_forbidden(self):
+        # Phase 0 (audit H1): DJ records are shared data; a signed-in
+        # non-admin can no longer delete them.
+        dj_id = self._seed_dj()
+        status, body = dispatch(
+            self.repo, "DELETE", f"/api/v1/djs/{dj_id}", {},
+            headers=self._session_headers())
+        self.assertEqual(status, 403)
+        self.assertEqual(body["error"]["code"], "forbidden")
+        self.assertIsNotNone(dj_service.dj_detail(self.repo, dj_id))
+
+    def test_delete_dj_with_admin_session_succeeds(self):
         dj_id = self._seed_dj()
         status, _ = dispatch(
             self.repo, "DELETE", f"/api/v1/djs/{dj_id}", {},
-            headers=self._session_headers())
+            headers=self._session_headers(admin=True))
         self.assertEqual(status, 200)
         self.assertIsNone(dj_service.dj_detail(self.repo, dj_id))
 
-    def test_get_dj_stays_public(self):
+    def test_get_dj_requires_a_session_and_the_record_in_scope(self):
+        # Phase 0 (audit C2): DJ detail is no longer public. A new DJ is
+        # vault-only, so a Starter session sees "not found" and only an
+        # admin (or a plan whose pool holds it) can read it.
         dj_id = self._seed_dj()
-        status, _ = dispatch(self.repo, "GET", f"/api/v1/djs/{dj_id}", {})
+        status, _ = dispatch(self.repo, "GET", f"/api/v1/djs/{dj_id}", {},
+                             headers={})
+        self.assertEqual(status, 401)
+        status, _ = dispatch(self.repo, "GET", f"/api/v1/djs/{dj_id}", {},
+                             headers=self._session_headers())
+        self.assertEqual(status, 404)
+        status, _ = dispatch(self.repo, "GET", f"/api/v1/djs/{dj_id}", {},
+                             headers=self._session_headers(admin=True))
         self.assertEqual(status, 200)
 
 
@@ -226,9 +254,17 @@ class StdlibSubmissionChecksTests(_Base):
         self.run_link_checks.return_value = {"checks": [], "targets": 0,
                                              "reachable": 0}
         self.repo.ingest_intelligence([RECORD], source="test")
+        # The station is vault-only: a Starter session may not run checks
+        # on it (404, nothing fetched); an admin session may.
         status, _ = dispatch(
             self.repo, "POST", f"/api/v1/stations/{STATION_KEY}/submission/checks",
             {}, headers=self._session_headers(),
+            link_fetcher=self.link_fetcher)
+        self.assertEqual(status, 404)
+        self.run_link_checks.assert_not_called()
+        status, _ = dispatch(
+            self.repo, "POST", f"/api/v1/stations/{STATION_KEY}/submission/checks",
+            {}, headers=self._session_headers(admin=True),
             link_fetcher=self.link_fetcher)
         self.assertEqual(status, 200)
         self.run_link_checks.assert_called_once()
@@ -301,9 +337,16 @@ class FastApiParityTests(_Base):
             self.client.delete(f"/api/v1/djs/{dj_id}",
                                headers=AUTO).status_code, 401)
         self.assertIsNotNone(dj_service.dj_detail(self.repo, dj_id))
+        # Phase 0 (audit H1): admin-only.
         self.assertEqual(
             self.client.delete(f"/api/v1/djs/{dj_id}",
                                headers=self._session_headers()).status_code,
+            403)
+        self.assertIsNotNone(dj_service.dj_detail(self.repo, dj_id))
+        self.assertEqual(
+            self.client.delete(f"/api/v1/djs/{dj_id}",
+                               headers=self._session_headers(admin=True)
+                               ).status_code,
             200)
 
     def test_checks_require_session(self):

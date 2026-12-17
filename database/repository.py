@@ -44,13 +44,16 @@ class IntelligenceRepository(Protocol):
                        category: str | None = ...,
                        qualification_status: str | None = ...,
                        review_status: str | None = ...,
+                       visibility: object = ...,
                        ) -> tuple[list[dict], int] | tuple[list[dict], int, int] \
                             | tuple[list[dict], int, int, int]:
         """Filtered listing; returns (rows, total[, dev_excluded]).
         When ``exclude_quarantined`` is set, stations whose post-fetch hard
         gate verdict is ``needs_review``/``rejected`` are hidden (kept for
         review, disabled from outreach), as are stations carrying an active
-        operator-audited ``raw_metadata.exclusion``. Nothing is ever deleted."""
+        operator-audited ``raw_metadata.exclusion``. Nothing is ever deleted.
+        ``visibility`` (an ``auth.entitlements.Scope``) restricts the rows AND
+        every count to what one caller may see; omitted means unrestricted."""
         ...
 
     def get_station(self, identity_key: str) -> dict | None: ...
@@ -199,7 +202,8 @@ class IntelligenceRepository(Protocol):
                   review_status: str | None = ...,
                   source: str | None = ...,
                   exclude_dev: bool = ...,
-                  exclude_rejected: bool = ...) \
+                  exclude_rejected: bool = ...,
+                  visibility: object = ...) \
             -> tuple[list[dict], int, int, int]:
         """Filtered DJ listing; returns (rows, total), default order by name.
 

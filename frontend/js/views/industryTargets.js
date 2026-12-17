@@ -4,6 +4,7 @@ import { api, ApiError } from "../api.js";
 import { el } from "../dom.js";
 import { openOutreachModal } from "./outreachModal.js";
 import { requestBanner } from "./discoveryRequest.js";
+import { revealForAdmins } from "./gate.js";
 
 const CATEGORIES = [
   ["", "all"],
@@ -83,7 +84,8 @@ function targetCard(target, onChanged) {
       openOutreachModal({ recipient, stationName: target.name || "" }) },
     "Compose outreach"));
   }
-  actions.push(el("button", { class: "subtle", onClick: async (event) => {
+  // Deleting a shared record is admin-only (server-enforced): admins only.
+  actions.push(revealForAdmins(el("button", { class: "subtle", onClick: async (event) => {
     if (!window.confirm(`Delete ${target.name || "this target"}?`)) return;
     event.currentTarget.disabled = true;
     try {
@@ -93,7 +95,7 @@ function targetCard(target, onChanged) {
       event.currentTarget.disabled = false;
       window.alert(error instanceof ApiError ? error.message : String(error));
     }
-  } }, "Delete"));
+  } }, "Delete")));
   return el("article", { class: "table-card card" },
     el("div", { class: "head" },
       el("div", {}, el("h3", {}, target.name || "(unnamed target)"),

@@ -26,6 +26,12 @@ from unittest import mock
 
 from auth.service import AuthService
 from backend.routes import dispatch
+from tests.entitlement_helpers import as_operator
+
+# Directory reads are entitlement-scoped (auth.entitlements); these tests
+# cover data behaviour, so calls without explicit headers run as the admin
+# operator. Calls that pass headers (anonymous checks) are unchanged.
+dispatch = as_operator(dispatch)
 from backend.webapp import DEFAULT_STATIC_ROOT
 from database.service import PersistenceService
 from djs import service as dj_service
@@ -71,13 +77,16 @@ class _Base(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.mkdtemp()
         self.service = PersistenceService(os.path.join(self._tmp, "test.db"))
-        # Outreach is personal: creating one requires a real session token
-        # (the DJ routes themselves stay public).
+        # Outreach is personal: creating one requires a real session token.
+        # The operator is an admin: deleting a shared DJ record is admin-only
+        # (Phase 0, audit H1; non-admin 403 is in test_entitlements_matrix).
         self.auth = AuthService(self.service)
+        operator = self.auth.create_user("phase4a@example.com")
+        self.service.vault_update_user(operator["user_id"],
+                                       {"is_admin": True, "plan": "label"})
         self.headers = {
             "authorization": "Bearer " + self.auth.create_session(
-                self.auth.create_user("phase4a@example.com")[
-                    "user_id"])["session_token"],
+                operator["user_id"])["session_token"],
         }
         # DJ creation is automation-only (fail-closed); DJ removal needs the
         # operator session above. Both are supplied explicitly per request.
@@ -214,7 +223,8 @@ class TestNoStationContactAutoConversion(_Base):
         }).encode("utf-8")
         # Personal-data gate: outreach cannot be created anonymously.
         anon_status, anon_env = dispatch(
-            self.service, "POST", "/api/v1/outreach", {}, payload)
+            self.service, "POST", "/api/v1/outreach", {}, payload,
+            headers=None)
         self.assertEqual((anon_status, anon_env["error"]["code"]),
                          (401, "unauthorized"))
         self.assertEqual(self._outreach_total(), 0)

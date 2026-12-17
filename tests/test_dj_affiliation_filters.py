@@ -21,6 +21,8 @@ used here.
 """
 from __future__ import annotations
 
+from tests._db_safety import SKIP_REASON, pg_test_dsn
+
 import os
 import tempfile
 import threading
@@ -307,15 +309,13 @@ class TestPostgresAffiliationSqlShape(unittest.TestCase):
         self.assertEqual(st._conn.statements, [])
 
 
-@unittest.skipUnless(os.environ.get("MIE_TEST_PG_DSN"),
-                     "requires MIE_TEST_PG_DSN pointing at a DISPOSABLE "
-                     "PostgreSQL database (never production)")
+@unittest.skipUnless(pg_test_dsn(), SKIP_REASON)
 class TestPostgresDjAffiliationFilters(_AffiliationContract,
                                        unittest.TestCase):
     def setUp(self):
         import psycopg
 
-        dsn = os.environ["MIE_TEST_PG_DSN"]
+        dsn = pg_test_dsn()
         self.schema = "affil_" + uuid.uuid4().hex[:12]
         admin = psycopg.connect(dsn)
         try:
@@ -333,7 +333,7 @@ class TestPostgresDjAffiliationFilters(_AffiliationContract,
             self.store._conn.close()
         except Exception:
             pass
-        admin = psycopg.connect(os.environ["MIE_TEST_PG_DSN"])
+        admin = psycopg.connect(pg_test_dsn())
         try:
             admin.execute(f'DROP SCHEMA IF EXISTS "{self.schema}" CASCADE')
             admin.commit()

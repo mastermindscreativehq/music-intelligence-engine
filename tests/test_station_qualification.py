@@ -28,6 +28,12 @@ import tempfile
 import unittest
 
 from backend.routes import dispatch
+from tests.entitlement_helpers import as_operator, operator_headers
+
+# Directory reads are entitlement-scoped (auth.entitlements); these tests
+# cover data behaviour, so calls without explicit headers run as the admin
+# operator. Calls that pass headers (anonymous checks) are unchanged.
+dispatch = as_operator(dispatch)
 
 from database.service import PersistenceService
 
@@ -313,7 +319,7 @@ class QuarantineListingApiTests(unittest.TestCase):
     def _list(self, query: str = "") -> dict:
         status, body = dispatch(
             self.repo, "GET", "/api/v1/stations", _query(query), None,
-            headers=AUTH)
+            headers=operator_headers(self.repo))
         self.assertEqual(status, 200)
         return body["data"]
 

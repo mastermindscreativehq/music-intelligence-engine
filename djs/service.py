@@ -209,7 +209,8 @@ def list_djs(repository, *, limit: int = 50, offset: int = 0,
              source: str | None = None,
              sort: str | None = None, order: str | None = None,
              exclude_dev: bool = False,
-             exclude_rejected: bool = False
+             exclude_rejected: bool = False,
+             visibility=None
              ) -> tuple[list[dict], int] | tuple[list[dict], int, int] \
              | tuple[list[dict], int, int, int]:
     """Filtered DJ listing; returns (rows, total) or, when ``exclude_dev``
@@ -236,7 +237,8 @@ def list_djs(repository, *, limit: int = 50, offset: int = 0,
         platform=platform, has_contact=has_contact, sort=sort, order=order,
         exclude_dev=exclude_dev, exclude_rejected=exclude_rejected,
         affiliation=affiliation, verification_status=verification_status,
-        review_status=review_status, source=source)
+        review_status=review_status, source=source,
+        **({"visibility": visibility} if visibility is not None else {}))
 
 
 def ingest_dj_discovery(repository, records: list[dict], *,

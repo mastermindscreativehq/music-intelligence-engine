@@ -22,6 +22,7 @@ import {
   fmtPct,
 } from "../dom.js";
 import { outreachHref } from "../router.js";
+import { requiresAuthForRecord } from "./gate.js";
 import { stationLocation } from "./stationLocation.js";
 import {
   contactStatusChip,
@@ -1023,6 +1024,7 @@ function intelligenceDetails(detail, intel, verification, submissionData,
 export function renderStationView(root, identityKey, basket) {
   for (const off of unsubscribeFns.splice(0)) off();
 
+  if (requiresAuthForRecord(root, "Station")) return;
   root.append(el("p", { class: "dim" }, "Loading…"));
 
   Promise.all([

@@ -386,9 +386,10 @@ class APIServerHarness:
         self.server.service.close()
         self.server.server_close()
 
-    def get(self, path: str, method: str = "GET"):
+    def get(self, path: str, method: str = "GET", headers=None):
         url = f"http://127.0.0.1:{self.port}{path}"
-        request = urllib.request.Request(url, method=method)
+        request = urllib.request.Request(url, method=method,
+                                         headers=headers or {})
         try:
             with urllib.request.urlopen(request, timeout=5) as response:
                 return response.status, json.loads(response.read())
@@ -403,11 +404,15 @@ class ApiTestCase(TempDBTestCase):
         self.harness.server.service.ingest_intelligence(
             [kzow_intelligence(), wxyz_minimal(), wcur_intelligence()],
             source="test")
+        # Directory reads are entitlement-scoped (auth.entitlements); these
+        # contract tests read as the admin operator, who sees every record.
+        from tests.entitlement_helpers import operator_headers
+        self.operator = operator_headers(self.harness.server.service)
         self.harness.start()
         self.addCleanup(self.harness.stop)
 
     def get(self, path, method="GET"):
-        return self.harness.get(path, method=method)
+        return self.harness.get(path, method=method, headers=self.operator)
 
 
 class Test09ApiStationListing(ApiTestCase):

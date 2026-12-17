@@ -35,6 +35,7 @@ from backend.contracts import validate_override_payload
 from backend.routes import dispatch
 from database.service import OVERRIDABLE_FIELDS, PersistenceService
 from fastapi.testclient import TestClient
+from tests.entitlement_helpers import make_user
 
 KEY = "domain:kqxr.example"
 OTHER_KEY = "domain:wmmx.example"
@@ -617,16 +618,28 @@ class PreservationTests(_ApiBase):
 # ===========================================================================
 
 class PublicRedactionTests(_ApiBase):
-    """Requirements 21-24: public GET hides operator internals."""
+    """Requirements 21-24: the customer-facing GET hides operator internals.
+
+    Since Phase 0 the detail read needs a session and the station in the
+    caller's plan pool (auth.entitlements). The redaction still matters for
+    every non-admin reader, so it is checked as a Starter whose free pool
+    holds both stations.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.repo.vault_release("stations", [KEY, OTHER_KEY], "free_pool")
+        _user, self.reader = make_user(self.repo, "reader@overrides.org")
 
     def _public_detail(self, key: str = KEY) -> dict:
-        response = self.get_station(key=key)
+        response = self.get_station(key=key, headers=self.reader)
         self.assertEqual(response.status_code, 200)
         return response.json()["data"]
 
-    def test_public_get_needs_no_auth(self):
-        response = self.get_station()
-        self.assertEqual(response.status_code, 200)
+    def test_detail_needs_a_session(self):
+        self.assertEqual(self.get_station().status_code, 401)
+        self.assertEqual(self.get_station(headers=self.reader).status_code,
+                         200)
 
     def test_public_get_does_not_expose_operator_overrides(self):
         self.dispatch_patch({"city": "Salem"})

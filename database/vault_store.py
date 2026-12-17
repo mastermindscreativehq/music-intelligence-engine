@@ -43,6 +43,35 @@ class VaultStoreMixin:
             row["visibility_tier"] = row.get("visibility_tier", "vault_only")
         return rows, int(total), int(more)
 
+    def _vault_table(self, category):
+        table, key = self._VAULT_TABLES[category]
+        if category == "stations" and getattr(self, "_is_postgres", False): table = "organizations"
+        return table, key
+
+    def record_visibility(self, category, record_id):
+        """``(visibility_tier, assigned_user_id)`` for one record, or None.
+
+        Used by ``auth.entitlements.can_view`` for every per-record read."""
+        table, key = self._vault_table(category)
+        ph = self._AUTH_PLACEHOLDER
+        row = self._auth_read_one(
+            f"SELECT visibility_tier, assigned_user_id FROM {table} WHERE {key}={ph}",
+            (record_id,))
+        if row is None:
+            return None
+        return row.get("visibility_tier"), row.get("assigned_user_id")
+
+    def vault_hidden_count(self, category, scope):
+        """How many records *scope* cannot see (0 for an unrestricted scope)."""
+        from auth.entitlements import scope_sql
+        clause = scope_sql(scope, self._AUTH_PLACEHOLDER)
+        if clause is None:
+            return 0
+        table, _key = self._vault_table(category)
+        sql, params = clause
+        row = self._auth_read_one(f"SELECT COUNT(*) AS n FROM {table} WHERE NOT {sql}", params)
+        return int(row["n"]) if row else 0
+
     def vault_release(self, category, target_ids, visibility_tier=None, assigned_user_id=None):
         table, key = self._VAULT_TABLES[category]
         if category == "stations" and getattr(self, "_is_postgres", False): table = "organizations"

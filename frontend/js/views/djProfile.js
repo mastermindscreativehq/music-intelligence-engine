@@ -21,6 +21,7 @@ import { djsHref, outreachHref } from "../router.js";
 import { stationLocation } from "./stationLocation.js";
 import { djStatusChip } from "./status.js";
 import { openOutreachModal } from "./outreachModal.js";
+import { requiresAuthForRecord, revealForAdmins } from "./gate.js";
 
 function errorBanner(error) {
   const detail = error instanceof ApiError
@@ -353,10 +354,10 @@ function outreachSection(detail, basket, onStagedChange) {
       add,
       composeNow,
       start,
-      // Removing a DJ needs a signed-in operator (server-enforced). Hide the
-      // control for signed-out visitors instead of offering a button that
-      // can only fail.
-      api.isLoggedIn() ? remove : null,
+      // Removing a shared DJ record is admin-only (server-enforced). The
+      // control is shown to admins only instead of a button that can only
+      // fail for everyone else.
+      revealForAdmins(remove),
       el("a", { class: "linkish", href: outreachHref },
         "View prepared records →")),
     status);
@@ -449,6 +450,7 @@ function intelligenceDetails(detail) {
  * ------------------------------------------------------------------------- */
 
 export function renderDJProfileView(root, djId, basket) {
+  if (requiresAuthForRecord(root, "DJ")) return;
   root.append(el("p", { class: "dim" }, "Loading…"));
 
   api.dj(djId).then((detail) => {

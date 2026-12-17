@@ -21,7 +21,36 @@ export function requiresAuth(root, label) {
   return true;
 }
 
-function signInCard(label) {
+// Station / DJ pages: signed-out visitors browse a public preview of the
+// directories (no contact details); a full record needs a signed-in plan.
+// The backend answers 401 for these reads either way: this is presentation.
+export function requiresAuthForRecord(root, label) {
+  if (api.isLoggedIn()) return false;
+  root.append(signInCard(label, `${label} details, contacts and submission `
+    + "routes are available to signed-in members. Sign in with Google to "
+    + "continue."));
+  return true;
+}
+
+// Admin-only controls (deleting shared DJ / industry-target records). The
+// node starts hidden and is revealed only when /auth/me reports an admin.
+// Presentation only: the backend answers 403 to every non-admin regardless.
+let adminCheck = null;
+window.addEventListener("mie:auth-changed", () => { adminCheck = null; });
+
+export function revealForAdmins(node) {
+  if (!node) return node;
+  node.hidden = true;
+  if (!api.isLoggedIn()) return node;
+  if (!adminCheck) {
+    adminCheck = api.me().then((data) => Boolean(data && data.user
+      && data.user.is_admin)).catch(() => false);
+  }
+  adminCheck.then((isAdmin) => { node.hidden = !isAdmin; });
+  return node;
+}
+
+function signInCard(label, message) {
   const status = el("span", { class: "account-status" });
   const signIn = el("button", {
     class: "primary",
@@ -46,10 +75,10 @@ function signInCard(label) {
   const what = label ? `${label} is` : "This part of the app is";
   return el("section", { class: "card" },
     el("h2", {}, "Sign in required"),
-    el("p", {},
+    el("p", {}, message || (
       `${what} part of your personal workspace. Sign in with Google to `
-      + "continue."),
+      + "continue.")),
     el("div", { class: "actions-row" }, signIn, status),
     el("p", { class: "dim" },
-      "Browsing stations and DJs stays open to everyone — no account needed."));
+      "A public preview of stations and DJs stays open to everyone — no account needed."));
 }

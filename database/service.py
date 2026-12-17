@@ -43,6 +43,7 @@ from crawler.urls import canonical_domain
 
 from database.auth_store import AuthStoreMixin
 from database.vault_store import VaultStoreMixin
+from auth.entitlements import scope_sql
 from database.schema import SCHEMA_VERSION, apply_migrations
 
 from discovery.events import (
@@ -945,10 +946,18 @@ class PersistenceService(VaultStoreMixin, AuthStoreMixin):
                       station_type: str | None = None,
                       category: str | None = None,
                       qualification_status: str | None = None,
-                      review_status: str | None = None
+                      review_status: str | None = None,
+                      visibility=None
                       ) -> tuple[list[dict], int] | tuple[list[dict], int, int] \
                             | tuple[list[dict], int, int, int]:
         clauses, params = [], []
+
+        # Entitlement scope (auth.entitlements): part of the BASE clauses, so
+        # totals and every excluded-count are scoped to what the caller may see.
+        _vis = scope_sql(visibility, "?")
+        if _vis is not None:
+            clauses.append(_vis[0])
+            params.extend(_vis[1])
         if q:
             clauses.append("name LIKE ? ESCAPE '\\'")
             params.append("%" + _like_escape(q) + "%")
@@ -1950,10 +1959,18 @@ class PersistenceService(VaultStoreMixin, AuthStoreMixin):
                  sort: str | None = None,
                  order: str | None = None,
                  exclude_dev: bool = False,
-                 exclude_rejected: bool = False
+                 exclude_rejected: bool = False,
+                 visibility=None
                  ) -> tuple[list[dict], int] | tuple[list[dict], int, int] \
                    | tuple[list[dict], int, int, int]:
         clauses, params = [], []
+
+        # Entitlement scope (auth.entitlements): part of the BASE clauses, so
+        # totals and every excluded-count are scoped to what the caller may see.
+        _vis = scope_sql(visibility, "?")
+        if _vis is not None:
+            clauses.append(_vis[0])
+            params.extend(_vis[1])
         if q:
             clauses.append(
                 "(name LIKE ? ESCAPE '\\' OR stage_name LIKE ? ESCAPE '\\'"
@@ -2152,9 +2169,17 @@ class PersistenceService(VaultStoreMixin, AuthStoreMixin):
         country: str | None = None,
         limit: int = 100,
         offset: int = 0,
+        visibility=None,
     ) -> tuple[list[dict], int]:
         clauses: list[str] = []
         params: list[object] = []
+
+        # Entitlement scope (auth.entitlements): part of the BASE clauses, so
+        # totals and every excluded-count are scoped to what the caller may see.
+        _vis = scope_sql(visibility, "?")
+        if _vis is not None:
+            clauses.append(_vis[0])
+            params.extend(_vis[1])
         if category:
             clauses.append("category = ?")
             params.append(category.strip().lower())

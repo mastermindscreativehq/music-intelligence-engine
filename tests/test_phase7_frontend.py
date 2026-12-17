@@ -27,6 +27,12 @@ from pathlib import Path
 from unittest import mock
 
 from backend.routes import LIST_PARAMS, ROUTE_TABLE, dispatch
+from tests.entitlement_helpers import as_operator, operator_headers
+
+# Directory reads are entitlement-scoped (auth.entitlements); these tests
+# cover the data contract, so calls without explicit headers run as the
+# admin operator.
+dispatch = as_operator(dispatch)
 from backend.webapp import DEFAULT_STATIC_ROOT, create_server
 from database.schema import SCHEMA_VERSION
 from database.service import (
@@ -285,6 +291,7 @@ class TestWebappLive(unittest.TestCase):
                                      conflict_verification_report(),
                                      source="live")
         cls.key = normalize_intelligence_record(record)[1]
+        cls.operator = operator_headers(storage)
         cls.server = create_server(storage, "127.0.0.1", 0,
                                    static_root=FRONTEND)
         cls.port = cls.server.server_address[1]
@@ -310,7 +317,7 @@ class TestWebappLive(unittest.TestCase):
             return (error.code, dict(error.headers), error.read())
 
     def get_json(self, path):
-        status, headers, body = self.request(path)
+        status, headers, body = self.request(path, headers=self.operator)
         import json
         return status, json.loads(body.decode("utf-8"))
 

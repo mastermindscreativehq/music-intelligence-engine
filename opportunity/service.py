@@ -276,12 +276,14 @@ def _passes(opp, *, tier, genre, country, station_type,
 def compute_opportunities(
     repository, track, *, limit=50, offset=0, tier=None, genre=None,
     country=None, station_type=None, has_contact=None, has_route=None,
-    outreach_status=None, sort="score", order="desc",
+    outreach_status=None, sort="score", order="desc", visibility=None,
 ) -> dict:
-    """Ranked opportunities for *track* across all active stations."""
+    """Ranked opportunities for *track* across the stations the caller may
+    see (``visibility``: an ``auth.entitlements.Scope``; None = all)."""
     stations, _total, _dev_excluded, _q_excluded = repository.list_stations(
         limit=MAX_STATIONS, offset=0, exclude_dev=True,
-        exclude_quarantined=True)
+        exclude_quarantined=True,
+        **({"visibility": visibility} if visibility is not None else {}))
     outreach_rows, _ = repository.list_outreach(
         limit=MAX_OUTREACH_SCAN, offset=0)
     history_by_key: dict[str, list[dict]] = {}

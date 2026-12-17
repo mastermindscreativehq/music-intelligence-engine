@@ -47,6 +47,10 @@ class TestFastAPIPhaseParity(unittest.TestCase):
         record = kzow()
         cls.storage.ingest_intelligence([record], source="tests")
         cls.kzow_key = _identity_key(record)
+        # Station reads are entitlement-scoped (auth.entitlements): put the
+        # fixture in the free pool so the signed-in (Starter) operator below
+        # may read it and run checks on it.
+        cls.storage.vault_release("stations", [cls.kzow_key], "free_pool")
         cls.fetcher = FakeFetcher(results={
             PUBLIC_OK: FetchResult(url=PUBLIC_OK, status=200,
                                    content_type="text/html",
@@ -79,7 +83,7 @@ class TestFastAPIPhaseParity(unittest.TestCase):
     def test_personal_routes_answer_401_without_a_session(self):
         # Anonymous access to the library must fail closed with the 401
         # envelope — no upload, no listing, no detail read — while the
-        # public surface (stations, health) stays open.
+        # public surface (health, the station list teaser) stays open.
         for method, call in (
                 ("POST", lambda: self.anon.post(
                     "/api/v1/tracks", content=mp3_bytes())),
@@ -93,10 +97,12 @@ class TestFastAPIPhaseParity(unittest.TestCase):
                 self.assertEqual(response.json()["error"]["code"],
                                  "unauthorized")
         self.assertEqual(self.anon.get("/api/v1/health").status_code, 200)
+        self.assertEqual(self.anon.get("/api/v1/stations").status_code, 200)
+        # Phase 0: a station's submission routes are no longer anonymous.
         self.assertEqual(
             self.anon.get(
                 f"/api/v1/stations/{self.kzow_key}/submission"
-            ).status_code, 200)
+            ).status_code, 401)
 
     # -- uploads -------------------------------------------------------------
 
@@ -222,6 +228,7 @@ class TestFastAPIPhaseParity(unittest.TestCase):
             website="https://parity-checks.example/")
         self.storage.ingest_intelligence([record], source="tests")
         key = _identity_key(record)
+        self.storage.vault_release("stations", [key], "free_pool")
 
         response = self.client.post(
             f"/api/v1/stations/{key}/submission/checks")
@@ -254,6 +261,7 @@ class TestFastAPIPhaseParity(unittest.TestCase):
             website="https://parity-ssrf.example/")
         self.storage.ingest_intelligence([record], source="tests")
         key = _identity_key(record)
+        self.storage.vault_release("stations", [key], "free_pool")
         self.fetcher.calls.clear()
         response = self.client.post(
             f"/api/v1/stations/{key}/submission/checks")

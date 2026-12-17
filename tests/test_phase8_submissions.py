@@ -422,6 +422,7 @@ class TestRepositoryTracksAndChecks(unittest.TestCase):
         record = kzow()
         self.svc.ingest_intelligence([record], source="tests")
         key = _identity_key(record)
+        self.svc.vault_release("stations", [key], "free_pool")
         for n in range(3):
             self.svc.record_link_check(key, {
                 "url": f"https://a.example/check{n}",
@@ -444,6 +445,7 @@ class TestRepositoryTracksAndChecks(unittest.TestCase):
         record = kzow()
         self.svc.ingest_intelligence([record], source="tests")
         key = _identity_key(record)
+        self.svc.vault_release("stations", [key], "free_pool")
         self.svc.record_link_check(key, {
             "url": "https://www.kzow.example/submit",
             "target_kind": "submission_url", "ok": True, "status": 200,
@@ -482,6 +484,9 @@ class TestDispatcherContract(unittest.TestCase):
         record = kzow()
         cls.svc.ingest_intelligence([record], source="tests")
         cls.kzow_key = _identity_key(record)
+        # Station reads are entitlement-scoped (auth.entitlements): the
+        # fixture sits in the free pool the signed-in operator can see.
+        cls.svc.vault_release("stations", [cls.kzow_key], "free_pool")
         # The library routes are personal: every call carries a real bearer
         # session (as the console does), and the anonymous case is pinned
         # separately in test_tracks_require_a_signed_in_operator.
@@ -649,6 +654,7 @@ class TestDispatcherContract(unittest.TestCase):
             name="Checks Happy Radio", website="https://checks-a.example/")
         self.svc.ingest_intelligence([record], source="tests")
         key = _identity_key(record)
+        self.svc.vault_release("stations", [key], "free_pool")
         fetcher = FakeFetcher(results={
             "https://media.example/submit": FetchResult(
                 url="https://media.example/submit", status=200,
@@ -698,6 +704,7 @@ class TestDispatcherContract(unittest.TestCase):
             name="Checks Ssrf Radio", website="https://checks-b.example/")
         self.svc.ingest_intelligence([record], source="tests")
         key = _identity_key(record)
+        self.svc.vault_release("stations", [key], "free_pool")
         spy = FakeFetcher()
         status, body = self.dispatch(
             "POST", f"/api/v1/stations/{key}/submission/checks",
@@ -802,6 +809,8 @@ class TestLiveWebappSubmissions(unittest.TestCase):
         svc.ingest_intelligence([station_a, station_b], source="tests")
         cls.key_a = _identity_key(station_a)
         cls.key_b = _identity_key(station_b)
+        # Entitlement scope: both stations are in the operator's free pool.
+        svc.vault_release("stations", [cls.key_a, cls.key_b], "free_pool")
 
         # The library routes are personal: these end-to-end calls carry a
         # real bearer session, exactly as the console does. The anonymous
@@ -1005,6 +1014,7 @@ class TestSubmissionServiceFunctions(unittest.TestCase):
         record = _submission_with("http://127.0.0.1:9/private")
         self.svc.ingest_intelligence([record], source="tests")
         key = _identity_key(record)
+        self.svc.vault_release("stations", [key], "free_pool")
         fetcher = FakeFetcher()
         summary = sub_service.run_link_checks(
             self.svc, fetcher, key, allow_private=False)

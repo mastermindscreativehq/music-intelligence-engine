@@ -61,6 +61,9 @@ from outreach.providers import provider_descriptors
 
 from opportunity import service as opportunity_service
 
+from auth import entitlements
+from backend import entitled_reads
+
 MAX_LIMIT = 200
 DEFAULT_LIMIT = 50
 
@@ -387,6 +390,17 @@ class Unauthorized(Exception):
 
 class Forbidden(Exception):
     """Authenticated user lacks the required admin role."""
+
+
+def _require_admin(service, headers):
+    """Signed-in admin, else 401 (signed out) or 403 (any other plan).
+
+    Fail-closed, matching ``backend.app._require_admin``: the session is
+    required FIRST, so a signed-out caller can never fall through."""
+    user = _require_session(service, headers)
+    if not entitlements.is_admin(user):
+        raise Forbidden("admin access required")
+    return user
 
 
 def _require_session(service, headers):
@@ -924,24 +938,18 @@ def _handle(service, method: str, match: re.Match, params: dict,
             "qualification_status": _first(params, "qualification_status"),
             "review_status": _first(params, "review_status"),
         }
-        # A status filter is a refinement of the SAME normal listing; it must
-        # never re-admit dev fixtures or quarantined rows. Explicit
-        # review/qualification filters are handled inside storage.
-        rows, total, dev_excluded, quarantined_excluded = \
-            service.list_stations(
-                limit=limit, offset=offset, q=_first(params, "q"),
-                status=status, genre=_first(params, "genre"),
-                format_filter=_first(params, "format"),
-                country=_first(params, "country"),
-                min_confidence=_min_confidence(params),
-                exclude_dev=True, exclude_quarantined=True,
-                **{k: v for k, v in filters.items() if v})
-        return 200, success_body({
-            "stations": [station_summary(r) for r in rows],
-            "total": total, "limit": limit, "offset": offset,
-            "dev_fixtures_excluded": dev_excluded,
-            "quarantined_excluded": quarantined_excluded,
-        })
+        filters = {k: v for k, v in filters.items() if v}
+        # One entitlement-scoped, quality-aware listing (auth.entitlements via
+        # backend.entitled_reads), identical to backend.app. A status filter
+        # refines the SAME listing and never re-admits dev fixtures or
+        # quarantined rows.
+        return 200, success_body(entitled_reads.stations_page(
+            service, _get_current_user(service, headers), limit=limit,
+            offset=offset, q=_first(params, "q"), status=status,
+            genre=_first(params, "genre"),
+            format_filter=_first(params, "format"),
+            country=_first(params, "country"),
+            min_confidence=_min_confidence(params), **filters))
 
     if path == "/api/v1/ingest":
         # Unauthenticated intelligence writes could forge qualification and
@@ -1028,6 +1036,7 @@ def _handle(service, method: str, match: re.Match, params: dict,
         user = _require_session(service, headers)
         if method == "POST":
             payload = _parse_json_body(body)
+            entitled_reads.guard_outreach_recipient(service, user, payload)
             record = outreach_service.create_outreach(
                 service, payload=payload, owner_user_id=user["user_id"])
             return 201, success_body(record)
@@ -1180,7 +1189,8 @@ def _handle(service, method: str, match: re.Match, params: dict,
             station_type=_first(params, "station_type"),
             has_contact=_opt_bool(params, "has_contact"),
             has_route=_opt_bool(params, "has_route"),
-            outreach_status=outreach_status, sort=sort, order=order)
+            outreach_status=outreach_status, sort=sort, order=order,
+            visibility=entitlements.scope_for(user))
         return 200, success_body(payload)
 
     # -- Phase 11: automation discovery jobs ----------------------------------
@@ -1198,9 +1208,7 @@ def _handle(service, method: str, match: re.Match, params: dict,
             return 200, success_body({"requests": service.list_discovery_requests(user)})
 
     if path.startswith("/api/v1/discovery-requests/") and method == "PATCH":
-        user = _get_current_user(service, headers)
-        if user is not None and not user.get("is_admin"):
-            raise Forbidden("admin access required")
+        _require_admin(service, headers)
         request_id = match.group("request_id")
         payload = _parse_json_body(body)
         if payload.get("status") not in (None, "approved", "fulfilled", "declined"):
@@ -1211,15 +1219,11 @@ def _handle(service, method: str, match: re.Match, params: dict,
         return 200, success_body(row)
 
     if path == "/api/v1/admin/users" and method == "GET":
-        user = _get_current_user(service, headers)
-        if user is not None and not user.get("is_admin"):
-            raise Forbidden("admin access required")
+        _require_admin(service, headers)
         return 200, success_body({"users": service.vault_users()})
 
     if path.startswith("/api/v1/admin/users/") and method == "PATCH":
-        user = _require_session(service, headers)
-        if not user.get("is_admin"):
-            raise Forbidden("admin access required")
+        _require_admin(service, headers)
         payload = _parse_json_body(body)
         if payload.get("plan") not in (None, "free", "pro", "label"):
             raise ValueError("plan must be free, pro, or label")
@@ -1227,9 +1231,7 @@ def _handle(service, method: str, match: re.Match, params: dict,
             match.group("user_id"), payload)})
 
     if path == "/api/v1/admin/vault/release" and method == "POST":
-        user = _require_session(service, headers)
-        if not user.get("is_admin"):
-            raise Forbidden("admin access required")
+        _require_admin(service, headers)
         payload = _parse_json_body(body)
         category, ids, tier = payload.get("category"), payload.get("target_ids"), payload.get("visibility_tier")
         if category not in ("stations", "djs", "industry_targets") or not isinstance(ids, list) or not ids:
@@ -1383,8 +1385,9 @@ def _handle(service, method: str, match: re.Match, params: dict,
             raise ValueError("'sort' must be name, station or discovered")
         if order not in ("asc", "desc"):
             raise ValueError("'order' must be asc or desc")
-        rows, total, dev_excluded, rejected_excluded = dj_service.list_djs(
-            service, limit=limit, offset=offset, q=_first(params, "q"),
+        return 200, success_body(entitled_reads.djs_page(
+            service, _get_current_user(service, headers), limit=limit,
+            offset=offset, q=_first(params, "q"),
             genre=_first(params, "genre"), country=_first(params, "country"),
             location=_first(params, "location"),
             station=_first(params, "station"),
@@ -1394,22 +1397,18 @@ def _handle(service, method: str, match: re.Match, params: dict,
             affiliation=_first(params, "affiliation"),
             verification_status=_first(params, "verification_status"),
             review_status=_first(params, "review_status"),
-            source=_first(params, "source"),
-            sort=sort, order=order, exclude_dev=True,
-            exclude_rejected=True)
-        return 200, success_body({
-            "djs": [dj_summary(r) for r in rows],
-            "total": total, "limit": limit, "offset": offset,
-            "dev_fixtures_excluded": dev_excluded,
-            "rejected_excluded": rejected_excluded,
-        })
+            source=_first(params, "source"), sort=sort, order=order))
 
     if path.startswith("/api/v1/djs/"):
         dj_id = match.group("dj_id")
         if method == "DELETE":
-            # Removing a shared DJ record is an operator action: a signed-in
-            # session is required before the record is even looked up.
-            _require_session(service, headers)
+            # DJ records are shared directory data: deleting one is
+            # admin-only, checked before the record is even looked up.
+            _require_admin(service, headers)
+        else:
+            user = _require_session(service, headers)
+            if not entitlements.can_view(service, user, "djs", dj_id):
+                raise DjNotFound(f"unknown dj {dj_id!r}")
         detail = dj_service.dj_detail(service, dj_id)
         if detail is None:
             raise DjNotFound(f"unknown dj {dj_id!r}")
@@ -1422,31 +1421,18 @@ def _handle(service, method: str, match: re.Match, params: dict,
     if path == "/api/v1/industry-targets":
         limit = _int_param(params, "limit", DEFAULT_LIMIT, 1, MAX_LIMIT)
         offset = _int_param(params, "offset", 0, 0, None)
-        rows, total = service.list_industry_targets(
-            category=_first(params, "category"),
-            country=_first(params, "country"),
-            limit=limit, offset=offset)
-        targets = []
-        for row in rows:
-            item = dict(row)
-            channels = service.get_industry_target_channels(row["target_id"])
-            item["channels"] = channels
-            item["channel_count"] = len(channels)
-            targets.append(item)
-        return 200, success_body({
-            "industry_targets": targets,
-            "total": total,
-            "limit": limit,
-            "offset": offset,
-        })
+        return 200, success_body(entitled_reads.industry_targets_page(
+            service, _get_current_user(service, headers), limit=limit,
+            offset=offset, category=_first(params, "category"),
+            country=_first(params, "country")))
 
     if path.startswith("/api/v1/industry-targets/"):
         target_id = match.group("target_id")
         if method == "DELETE":
-            _require_session(service, headers)
-        rows, _total = service.list_industry_targets(limit=MAX_LIMIT, offset=0)
-        target = next((row for row in rows
-                       if row["target_id"] == target_id), None)
+            user = _require_admin(service, headers)
+        else:
+            user = _require_session(service, headers)
+        target = entitled_reads.scoped_industry_target(service, user, target_id)
         if target is None:
             raise IndustryTargetNotFound(f"unknown industry target {target_id!r}")
         channels = service.get_industry_target_channels(target_id)
@@ -1465,11 +1451,20 @@ def _handle(service, method: str, match: re.Match, params: dict,
         return 200, success_body(item)
 
     key = match.group("key")
+
+    def require_visible_station(key: str) -> dict:
+        # Per-record entitlement gate (auth.entitlements.can_view): signed
+        # out -> 401; outside the caller's pool -> 404, exactly like a
+        # station that does not exist.
+        user = _require_session(service, headers)
+        if not entitlements.can_view(service, user, "stations", key):
+            raise StationNotFound(f"unknown station {key!r}")
+        return require_station(key)
+
     if path.endswith("/submission/checks"):
-        if method == "POST":
-            # Triggers outbound fetches and writes check rows: operator only.
-            _require_session(service, headers)
-        require_station(key)
+        # POST triggers outbound fetches and writes check rows; both verbs
+        # expose submission routes, so both need an in-scope station.
+        require_visible_station(key)
         if method == "POST":
             view = submission_service.run_link_checks(
                 service, link_fetcher, key,
@@ -1479,13 +1474,13 @@ def _handle(service, method: str, match: re.Match, params: dict,
         history = submission_service.link_history(service, key, limit=limit)
         return 200, success_body(history)
     if path.endswith("/submission"):
-        require_station(key)
+        require_visible_station(key)
         last_checks = submission_service.last_checks_by_target(
             service.get_link_checks(key, limit=50))
         return 200, success_body(
             submission_view(key, service.get_submission(key), last_checks))
     if path.endswith("/intelligence"):
-        row = require_station(key)
+        row = require_visible_station(key)
         return 200, success_body(intelligence_payload(
             station=row,
             emails=service.get_station_emails(key),
@@ -1513,17 +1508,17 @@ def _handle(service, method: str, match: re.Match, params: dict,
             raise StationNotFound(f"unknown station {key!r}")
         return 200, success_body(station_detail(require_station(key)))
     if path.endswith("/contacts"):
-        row = require_station(key)
+        row = require_visible_station(key)
         return 200, success_body(contacts_payload(
             station=row,
             contacts=service.get_station_contacts(key),
             submission=service.get_submission(key),
         ))
     if path.endswith("/verification"):
-        require_station(key)
+        require_visible_station(key)
         return 200, success_body(
             {"verification": service.get_verification(key)})
-    row = require_station(key)
+    row = require_visible_station(key)
     return 200, success_body(station_detail(row))
 
 

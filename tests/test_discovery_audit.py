@@ -18,6 +18,12 @@ import unittest
 from unittest import mock
 
 from backend.routes import dispatch
+from tests.entitlement_helpers import as_operator
+
+# Directory reads are entitlement-scoped (auth.entitlements); these tests
+# cover data behaviour, so calls without explicit headers run as the admin
+# operator. Calls that pass headers (anonymous checks) are unchanged.
+dispatch = as_operator(dispatch)
 from database.service import PersistenceService
 from discovery.audit import build_discovery_audit
 from djs import service as dj_service

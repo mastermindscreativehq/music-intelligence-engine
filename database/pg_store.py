@@ -39,6 +39,7 @@ from discovery.events import get_logger, log_event
 from discovery.models import utc_now_iso
 
 from database.auth_store import AuthStoreMixin
+from auth.entitlements import scope_sql
 from database.vault_store import VaultStoreMixin
 from database.schema_migrations import apply_pg_migrations
 from database.service import (
@@ -694,10 +695,18 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
                       station_type: str | None = None,
                       category: str | None = None,
                       qualification_status: str | None = None,
-                      review_status: str | None = None
+                      review_status: str | None = None,
+                      visibility=None
                       ) -> tuple[list[dict], int] | tuple[list[dict], int, int] \
                             | tuple[list[dict], int, int, int]:
         clauses, params = [], []
+
+        # Entitlement scope (auth.entitlements): part of the BASE clauses, so
+        # totals and every excluded-count are scoped to what the caller may see.
+        _vis = scope_sql(visibility, "%s")
+        if _vis is not None:
+            clauses.append(_vis[0])
+            params.extend(_vis[1])
         if q:
             clauses.append("name ILIKE %s")
             params.append(f"%{q}%")
@@ -1555,10 +1564,18 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
                  affiliation: str | None = None,
                  verification_status: str | None = None,
                  review_status: str | None = None,
-                 source: str | None = None
+                 source: str | None = None,
+                 visibility=None
                  ) -> tuple[list[dict], int] | tuple[list[dict], int, int] \
                    | tuple[list[dict], int, int, int]:
         clauses, params = [], []
+
+        # Entitlement scope (auth.entitlements): part of the BASE clauses, so
+        # totals and every excluded-count are scoped to what the caller may see.
+        _vis = scope_sql(visibility, "%s")
+        if _vis is not None:
+            clauses.append(_vis[0])
+            params.extend(_vis[1])
         if q:
             clauses.append(
                 "(lower(name) ILIKE lower(%s) "
@@ -1735,10 +1752,17 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
 
     def list_industry_targets(
         self, *, category: str | None = None, country: str | None = None,
-        limit: int = 100, offset: int = 0,
+        limit: int = 100, offset: int = 0, visibility=None,
     ) -> tuple[list[dict], int]:
         clauses: list[str] = []
         params: list[object] = []
+
+        # Entitlement scope (auth.entitlements): part of the BASE clauses, so
+        # totals and every excluded-count are scoped to what the caller may see.
+        _vis = scope_sql(visibility, "%s")
+        if _vis is not None:
+            clauses.append(_vis[0])
+            params.extend(_vis[1])
         if category:
             clauses.append("category = %s")
             params.append(category.strip().lower())

@@ -15,6 +15,12 @@ from unittest import mock
 
 from auth.service import AuthService
 from backend.routes import dispatch
+from tests.entitlement_helpers import as_operator
+
+# Directory reads are entitlement-scoped (auth.entitlements); these tests
+# cover data behaviour, so calls without explicit headers run as the admin
+# operator. Calls that pass headers (anonymous checks) are unchanged.
+dispatch = as_operator(dispatch)
 from database.service import PersistenceService
 from djs.service import (
     DJ_CHANNEL_ROUTE_CLASS,
@@ -597,8 +603,12 @@ class TestDJDispatch(_BaseDBTest):
         self.addCleanup(env.stop)
         self.automation = {"Authorization": "Bearer phase4-automation"}
         auth = AuthService(self.service)
-        token = auth.create_session(
-            auth.create_user("phase4-djs@example.com")["user_id"])["session_token"]
+        operator = auth.create_user("phase4-djs@example.com")
+        # Deleting a shared DJ record is admin-only (Phase 0, audit H1); the
+        # non-admin 403 is pinned in tests/test_entitlements_matrix.py.
+        self.service.vault_update_user(operator["user_id"],
+                                       {"is_admin": True, "plan": "label"})
+        token = auth.create_session(operator["user_id"])["session_token"]
         self.session = {"Authorization": "Bearer " + token}
 
     def test_post_create_dj(self):

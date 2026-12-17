@@ -14,6 +14,8 @@ tests pin the database-backed behavior:
 
 from __future__ import annotations
 
+from tests._db_safety import SKIP_REASON, pg_test_dsn
+
 import hashlib
 import os
 import subprocess
@@ -294,12 +296,11 @@ class HandoffEndpointAcrossInstancesTests(unittest.TestCase):
             self.assertEqual(replay.json()["error"]["code"], "handoff_invalid")
 
 
-@unittest.skipUnless(os.environ.get("MIE_TEST_PG_DSN"),
-                     "set MIE_TEST_PG_DSN to a disposable PostgreSQL database")
+@unittest.skipUnless(pg_test_dsn(), SKIP_REASON)
 class PostgresHandoffStoreTests(unittest.TestCase):
     def test_pg_handoff_is_single_use_across_storage_instances(self):
         from database.pg_store import PostgresStorage
-        dsn = os.environ["MIE_TEST_PG_DSN"]
+        dsn = pg_test_dsn()
         first = PostgresStorage(dsn=dsn)
         second = PostgresStorage(dsn=dsn)
         try:

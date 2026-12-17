@@ -1,12 +1,19 @@
 """Phase 6 tests: verification persistence, dual-backend parity,
 PostgreSQL migrations/storage guards, and the FastAPI application.
 
-Offline guarantees preserved: PostgreSQL integration is env-gated
-(MIE_PG_DSN) and skipped cleanly when absent; FastAPI runs in-process via
+Offline guarantees preserved: PostgreSQL integration is env-gated on the
+dedicated MIE_TEST_PG_DSN (a DISPOSABLE database, never the production
+MIE_PG_DSN; see tests/_db_safety.py) and skipped cleanly when absent; FastAPI runs in-process via
 TestClient over the SQLite reference backend.
 """
 
 from __future__ import annotations
+
+from tests._db_safety import SKIP_REASON, isolate_production_database, \
+    pg_test_dsn
+
+# Before backend.app is imported below (it loads .env).
+isolate_production_database()
 
 import contextlib
 import io
@@ -316,8 +323,7 @@ class TestSqliteParity(ParityContractMixin, unittest.TestCase):
         self.assertIsInstance(storage, IntelligenceRepository)
 
 
-@unittest.skipUnless(os.environ.get("MIE_PG_DSN"),
-                     "PostgreSQL integration requires MIE_PG_DSN")
+@unittest.skipUnless(pg_test_dsn(), SKIP_REASON)
 class TestPostgresParity(ParityContractMixin, unittest.TestCase):
     """Live PostgreSQL parity, isolated in an ephemeral schema.
 
@@ -334,9 +340,11 @@ class TestPostgresParity(ParityContractMixin, unittest.TestCase):
     schema: str | None = None
 
     def setUp(self):
-        dsn = os.environ.get("MIE_PG_DSN")
+        # Only the dedicated disposable test database: never MIE_PG_DSN,
+        # which may be production (tests/_db_safety.py).
+        dsn = pg_test_dsn()
         if not dsn:
-            self.skipTest("PostgreSQL integration requires MIE_PG_DSN")
+            self.skipTest(SKIP_REASON)
         try:
             import psycopg
         except ImportError:  # pragma: no cover - env-dependent
@@ -362,7 +370,7 @@ class TestPostgresParity(ParityContractMixin, unittest.TestCase):
     def tearDown(self):
         if not self.schema:
             return
-        dsn = os.environ.get("MIE_PG_DSN")
+        dsn = pg_test_dsn()
         if dsn:
             try:
                 import psycopg  # pragma: no cover - always installed here
@@ -379,8 +387,7 @@ class TestPostgresParity(ParityContractMixin, unittest.TestCase):
         self.schema = None
 
     def make_storage(self):
-        return PostgresStorage(dsn=os.environ["MIE_PG_DSN"],
-                               search_path=self.schema)
+        return PostgresStorage(dsn=pg_test_dsn(), search_path=self.schema)
 
 
 # ---------------------------------------------------------------------------
@@ -572,6 +579,11 @@ class TestFastAPIApp(unittest.TestCase):
             create_app(storage), raise_server_exceptions=False,
             headers={"Authorization": "Bearer phase6-automation"})
         cls.storage = storage
+        # Directory reads are entitlement-scoped (auth.entitlements): reads
+        # run as the admin operator, who sees every record. Ingest keeps the
+        # automation credential above.
+        from tests.entitlement_helpers import operator_headers
+        cls.operator = operator_headers(storage)
         # LIFO: the DB connection closes before the temp dir is removed.
         cls.addClassCleanup(cls._tmp.cleanup)
         cls.addClassCleanup(storage.close)
@@ -579,7 +591,7 @@ class TestFastAPIApp(unittest.TestCase):
     # -- helpers -------------------------------------------------------------
 
     def get_json(self, path):
-        response = self.client.get(path)
+        response = self.client.get(path, headers=self.operator)
         return response.status_code, response.json()
 
     # -- contract ---------------------------------------------------------------
