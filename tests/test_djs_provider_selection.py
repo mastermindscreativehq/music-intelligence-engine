@@ -32,9 +32,12 @@ def _clear_env():
 class DjsProviderSelectionTests(unittest.TestCase):
 
     def setUp(self):
-        _clear_env()
-
-    def tearDown(self):
+        # Snapshot the environment and restore it afterwards. The test process
+        # holds these variables blank (tests/_db_safety.py) so .env cannot
+        # refill them; leaving them unset would undo that for later tests.
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
         _clear_env()
 
     def test_serpapi_key_selects_dedicated_provider(self):
