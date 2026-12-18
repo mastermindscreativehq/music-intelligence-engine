@@ -1,199 +1,123 @@
-/* DJ list view (#/djs) — find and open a DJ profile (Phase 4).
+/* DJ list view (#/djs): find and open a DJ profile.
  *
- * Search + optional filters and an action-first list of the DJs the
- * operator has recorded. Filters map onto the real backend listing
- * endpoint; the backend owns interpretation. Each row opens the DJ profile
- * (the DJ outreach intake). Everything here is presentation only: names and
- * values come verbatim from the backend. */
+ * Search plus filters mapped onto the real listing endpoint, including the
+ * backend's sort (name / station / discovered). Each row opens the DJ profile
+ * (the DJ outreach intake). Values come verbatim from the backend.
+ *
+ * Discovering new DJs from the web is an admin operation (Admin Chamber,
+ * shared SerpAPI budget). This page no longer shows a discovery box that
+ * could not run for customers. */
 
-import { api, ApiError } from "../api.js";
+import { api } from "../api.js";
 import { chips, el } from "../dom.js";
 import { djHref } from "../router.js";
+import {
+  contactBadge, emptyState, errorState, field, loadingState, pageHead,
+  pagination, rememberState, rememberedState, resultSummary, select,
+} from "../ui.js";
 import { stationLocation } from "./stationLocation.js";
 import { djStatusChip } from "./status.js";
+import { planNotice } from "./discoveryRequest.js";
 
-const LIMIT_CHOICES = [25, 50, 100, 200];
-
-function errorBanner(error) {
-  const detail = error instanceof ApiError
-    ? `${error.code}: ${error.message}`
-    : String(error);
-  return el("div", { class: "banner-error", role: "alert" },
-    "Could not reach DJ data. ", el("strong", {}, detail),
-    " — check that the engine server is running.");
-}
-
-function emptyState() {
-  return el("div", { class: "banner-info" },
-    "No DJs match the current search. Try clearing the search box.");
-}
-
-function filterForm(current, onApply) {
-  const field = (labelText, input) =>
-    el("label", { class: "field" }, el("span", {}, labelText), input);
-
-  const text = (name, placeholder, value) => {
-    const node = el("input", {
-      type: "text", name, placeholder, value: value ?? "",
-      autocomplete: "off",
-    });
-    return node;
-  };
-
-  const limitSelect = el(
-    "select", { name: "limit" },
-    LIMIT_CHOICES.map((value) =>
-      el("option", { value, selected: Number(current.limit || 50) === value },
-        `${value} / page`)),
-  );
-
-  const hasContactSelect = el(
-    "select", { name: "has_contact" },
-    el("option", { value: "", selected: !current.has_contact }, "any"),
-    el("option", { value: "true", selected: current.has_contact === "true" },
-      "with contact"),
-    el("option", { value: "false", selected: current.has_contact === "false" },
-      "no contact"),
-  );
-
-  const form = el(
-    "form",
-    { class: "filter-form", onSubmit: (event) => {
-      event.preventDefault();
-      const data = new FormData(form);
-      onApply(Object.fromEntries(data.entries()));
-    } },
-    field("search DJ", text("q", "e.g. DJ Nobody", current.q)),
-    field("genre", text("genre", "e.g. hip hop", current.genre)),
-    field("country", text("country", "e.g. US", current.country)),
-    field("location", text("location", "e.g. Seattle", current.location)),
-    field("DJ type",
-      text("dj_type", "e.g. wedding DJ", current.dj_type)),
-    field("platform", text("platform", "e.g. Mixcloud", current.platform)),
-    field("Station affiliation",
-      text("station", "e.g. KEXP (optional)", current.station)),
-    field("contact", hasContactSelect),
-    field("page size", limitSelect),
-    el("button", { class: "primary", type: "submit" }, "Search"),
-    el("button", {
-      class: "subtle", type: "button",
-      onClick: () => onApply({}),
-    }, "Reset"),
-  );
-  return form;
-}
-
-function summaryLine(total, devExcluded, rejectedExcluded) {
-  let line = `${total} DJ${total === 1 ? "" : "s"} found`;
-  if (devExcluded) {
-    line += ` · ${devExcluded} development/test fixture${devExcluded === 1 ? "" : "s"} hidden`;
-  }
-  if (rejectedExcluded) {
-    line += ` · ${rejectedExcluded} non-DJ record${rejectedExcluded === 1 ? "" : "s"} hidden`;
-  }
-  return line;
-}
+const FILTER_KEYS = ["q", "genre", "country", "location", "dj_type", "platform",
+  "station", "has_contact", "sort", "order"];
+const DEFAULTS = { limit: 50, offset: 0 };
+const MEMORY = "djs";
 
 function resultRow(dj) {
-  const subtitle = [dj.station_name, dj.program]
-    .filter((value) => value)
-    .join(" · ") || dj.platform || "—";
-  return el(
-    "tr",
-    { class: "dj-row" },
+  const subtitle = [dj.station_name, dj.program].filter(Boolean).join(" · ") || dj.platform || "";
+  return el("tr", { class: "dj-row" },
     el("td", {},
-      el("a", { class: "station-name", href: djHref(dj.dj_id) },
-        dj.stage_name || dj.name || "(unnamed DJ)"),
-      el("div", { class: "dim" }, subtitle),
+      el("a", { class: "station-name", href: djHref(dj.dj_id) }, dj.stage_name || dj.name || "(unnamed DJ)"),
+      subtitle ? el("div", { class: "dim" }, subtitle) : null,
       el("div", { class: "overview-row" }, djStatusChip(dj))),
     el("td", {}, chips(dj.genres)),
-    el("td", {}, chips(dj.formats)),
     el("td", { class: "dim" }, stationLocation(dj) || "—"),
+    el("td", {}, dj.teaser ? contactBadge("locked") : contactBadge(dj.has_contact ? "available" : "none")),
     el("td", { class: "actions-cell" },
-      el("a", { class: "buttonish subtle", href: djHref(dj.dj_id) },
-        "Open DJ")),
-  );
+      el("a", { class: "buttonish subtle", href: djHref(dj.dj_id) }, "Open")));
+}
+
+function summaryExtras(data) {
+  const parts = [];
+  if (data.dev_fixtures_excluded) parts.push(`${data.dev_fixtures_excluded} test fixture${data.dev_fixtures_excluded === 1 ? "" : "s"} hidden`);
+  if (data.rejected_excluded) parts.push(`${data.rejected_excluded} non-DJ record${data.rejected_excluded === 1 ? "" : "s"} hidden`);
+  return parts.length ? el("p", { class: "dim small" }, parts.join(" · ")) : null;
 }
 
 export function renderDJsView(root) {
-  let state = { limit: 50, offset: 0 };
-  const resultsCard = el("section", { class: "card" });
+  let state = rememberedState(MEMORY, DEFAULTS);
+  const notice = el("div");
+  const results = el("section", { class: "card results-card", "aria-live": "polite" });
+  const isFiltered = () => FILTER_KEYS.filter((k) => k !== "sort" && k !== "order").some((key) => state[key]);
+  const text = (name, placeholder) => el("input", { type: "search", name, placeholder,
+    value: state[name] ?? "", autocomplete: "off" });
 
-  // -- Phase 4c: independent public-web DJ discovery ------------------------
-  // A deliberately tiny, front-end-only control. It drives the honest
-  // POST /api/v1/djs/discover endpoint: when the live provider is not
-  // configured the backend answers 503 (dj_discovery_provider_not_configured)
-  // and we show that plainly — we never fabricate DJs or pretend seeds are
-  // live results.
-  const discoverInput = el("input", { type: "search", placeholder: "query…" });
-  const discoverCard = el("section", { class: "card" },
-    el("h2", {}, "Discover independent DJs"),
-    el("p", { class: "dim" }, "Search the public web (e.g. “Afrobeats DJs in "
-      + "New York”). Independent professionals only — never radio stations."),
-    discoverInput,
-    el("button", { class: "primary" }, "Discover"),
-    el("p", { class: "dj-discover-status" }));
-  const discoverStatus = discoverCard.querySelector(".dj-discover-status");
+  const form = el("form", { class: "filter-bar", role: "search", onSubmit: (event) => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(form).entries());
+    state = { limit: Number(data.limit) || 50, offset: 0 };
+    for (const key of FILTER_KEYS) if (data[key] && data[key].trim()) state[key] = data[key].trim();
+    load();
+  } },
+  field("Search", text("q", "DJ or programme name")),
+  field("Genre", text("genre", "e.g. hip hop")),
+  field("Location", text("location", "City or region")),
+  field("Country", text("country", "e.g. US")),
+  field("Contact", select("has_contact", [["", "Any"], ["true", "Has a contact"], ["false", "No contact yet"]], state.has_contact)),
+  field("Sort", select("sort", [["", "Default"], ["name", "Name"], ["station", "Station"], ["discovered", "Recently discovered"]], state.sort)),
+  field("Per page", select("limit", [["25", "25"], ["50", "50"], ["100", "100"], ["200", "200"]], String(state.limit))),
+  el("details", { class: "more-filters", open: Boolean(state.dj_type || state.platform || state.station || state.order) },
+    el("summary", {}, "More filters"),
+    el("div", { class: "filter-bar" },
+      field("DJ type", text("dj_type", "e.g. radio host, club DJ")),
+      field("Platform", text("platform", "e.g. Mixcloud")),
+      field("Station affiliation", text("station", "e.g. KEXP")),
+      field("Order", select("order", [["", "Default"], ["asc", "Ascending"], ["desc", "Descending"]], state.order)))),
+  el("div", { class: "filter-actions" },
+    el("button", { class: "primary", type: "submit" }, "Search"),
+    el("button", { class: "subtle", type: "button", onClick: () => reset() }, "Reset")));
 
-  (async function () {
-    if (!discoverInput) return;
-    discoverStatus.replaceChildren("Live provider not configured — DJ "
-      + "discovery is unavailable until DJS_SEARCH_* is set (see "
-      + ".env.example).");
-  })();
+  function reset() {
+    state = { ...DEFAULTS };
+    for (const node of form.querySelectorAll("input")) node.value = "";
+    for (const node of form.querySelectorAll("select")) node.value = node.name === "limit" ? "50" : "";
+    load();
+  }
 
   async function load() {
-    resultsCard.replaceChildren(el("p", { class: "dim" }, "Loading…"));
+    rememberState(MEMORY, state);
+    results.replaceChildren(loadingState("Loading DJs…"));
     try {
       const data = await api.djs(state);
-      if ((data.djs || []).length === 0) {
-        resultsCard.replaceChildren(
-          el("h2", {}, "DJs"), emptyState());
+      const rows = data.djs || [];
+      notice.replaceChildren(planNotice(data, "DJs") || "");
+      if (!rows.length) {
+        results.replaceChildren(emptyState(isFiltered()
+          ? { filtered: true, title: "No DJs match these filters.", body: "Try a broader search or clear the filters.", onReset: reset }
+          : { title: "No DJs in your pool yet.", body: "DJs appear here as the MIE team verifies and releases them." }));
         return;
       }
-      resultsCard.replaceChildren(
-        el("h2", {}, "DJs"),
-        el("p", { class: "dim" }, summaryLine(data.total, data.dev_fixtures_excluded, data.rejected_excluded)),
-        el("table", { class: "results" },
-          el("thead", {}, el("tr", {},
-            el("th", {}, "DJ"), el("th", {}, "genres"),
-            el("th", {}, "formats"), el("th", {}, "location"),
-            el("th", {}, "open"))),
-          el("tbody", {},
-            (data.djs || []).map((dj) => resultRow(dj)))),
-        pagination(data));
+      results.replaceChildren(
+        resultSummary({ total: data.total, offset: data.offset, count: rows.length, noun: "DJ" }),
+        summaryExtras(data),
+        el("div", { class: "table-wrap" },
+          el("table", { class: "results" },
+            el("thead", {}, el("tr", {},
+              el("th", { scope: "col" }, "DJ"), el("th", { scope: "col" }, "Genres"),
+              el("th", { scope: "col" }, "Location"), el("th", { scope: "col" }, "Contact"),
+              el("th", { scope: "col" }, el("span", { class: "sr-only" }, "Open")))),
+            el("tbody", {}, rows.map(resultRow)))),
+        pagination({ total: data.total, limit: data.limit, offset: data.offset,
+          onPage: (offset) => { state.offset = offset; load(); window.scrollTo(0, 0); } }));
     } catch (error) {
-      resultsCard.replaceChildren(el("h2", {}, "DJs"), errorBanner(error));
+      results.replaceChildren(errorState(error, load));
     }
   }
 
-  function pagination(data) {
-    const back = el("button", {
-      disabled: data.offset === 0,
-      onClick: () => { state.offset = Math.max(0, state.offset - data.limit); load(); },
-    }, "← previous");
-    const next = el("button", {
-      disabled: data.offset + data.limit >= data.total,
-      onClick: () => { state.offset += data.limit; load(); },
-    }, "next →");
-    return el("div", { class: "actions-row" }, back, next);
-  }
-
-  const card = el("section", { class: "card" },
-    el("h2", {}, "Find a DJ"),
-    el("p", { class: "dim" },
-      "Search the DJ profiles on record, open one, and prepare outreach ",
-      "with a release from My music."),
-    filterForm(state, (applied) => {
-      state = { ...state, offset: 0 };
-      for (const key of ["q", "genre", "country", "location", "station"]) {
-        if (applied[key]) state[key] = applied[key];
-        else delete state[key];
-      }
-      if (applied.limit) state.limit = Number(applied.limit);
-      load();
-    }));
-
-  root.append(card, resultsCard);
+  root.append(
+    pageHead("Discover", "DJs",
+      "Radio hosts and independent DJs in your pool. Open a profile to see channels and prepare outreach with a release from My music."),
+    el("section", { class: "card filter-card" }, form), notice, results);
   load();
 }

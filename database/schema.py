@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 20
 
 MIGRATIONS: list[tuple[int, str]] = [
     (1, """
@@ -431,7 +431,310 @@ CREATE INDEX IF NOT EXISTS idx_discovery_jobs_started
 CREATE INDEX IF NOT EXISTS idx_discovery_jobs_org
     ON discovery_jobs(organization_type);
 """),
+
+    # Auth + Google Gmail integration (minimal vertical slice)
+    (9, """
+CREATE TABLE IF NOT EXISTS users (
+    user_id           TEXT PRIMARY KEY,
+    email             TEXT UNIQUE NOT NULL,
+    name              TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    last_login_at     TEXT
+);
+
+CREATE TABLE IF NOT EXISTS user_google_accounts (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id           TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    google_id         TEXT UNIQUE,
+    email             TEXT NOT NULL,
+    picture           TEXT,
+    access_token      TEXT,
+    refresh_token     TEXT,
+    token_expiry      TEXT,
+    scopes            TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    UNIQUE(user_id, email)
+);
+CREATE INDEX IF NOT EXISTS idx_uga_user ON user_google_accounts(user_id);
+
+CREATE TABLE IF NOT EXISTS user_sessions (
+    session_token     TEXT PRIMARY KEY,
+    user_id           TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    created_at        TEXT NOT NULL,
+    expires_at        TEXT NOT NULL,
+    revoked_at        TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_us_user ON user_sessions(user_id);
+"""),
+
+    # OAuth CSRF state for the Google connect flow. A row is minted by
+    # /auth/google/start, embedded in the authorization URL, and consumed
+    # once by /auth/google/callback (single-use, short-lived). ``state`` is
+    # cryptographically random and only ever lives server-side; the callback
+    # requires a match against this table, so a third party can never splice
+    # an authorization code into another user's flow. ``user_id`` is the
+    # logged-in operator who started the flow (NULL lets an anonymous
+    # operator connect Gmail; the callback then creates their user + session).
+    (10, """
+CREATE TABLE IF NOT EXISTS oauth_state (
+    state          TEXT PRIMARY KEY,
+    user_id        TEXT REFERENCES users(user_id) ON DELETE CASCADE,
+    created_at     TEXT NOT NULL,
+    expires_at     TEXT NOT NULL,
+    consumed_at    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_state_user
+    ON oauth_state(user_id);
+"""),
+
+    # PKCE code verifier for the Google connect flow. google-auth-oauthlib
+    # generates the verifier inside Flow.authorization_url() and puts the
+    # matching challenge in the authorization URL; the token exchange in the
+    # callback must replay the SAME verifier or Google answers
+    # ``invalid_grant: Missing code verifier``. The verifier is bound to the
+    # single-use ``state`` row (never a cookie), so it survives the redirect
+    # identically for local HTTP and production HTTPS, and concurrent login
+    # attempts each keep their own verifier.
+    (11, """
+ALTER TABLE oauth_state ADD COLUMN code_verifier TEXT;
+"""),
+
+    # Persistent official listening URL per release (My Music). The blob is
+    # still content-addressed and opaque; this adds the ONE operator-owned
+    # piece of presentation metadata the outreach handoff needs: where the
+    # release can be heard. It is editable after upload and defaults to NULL,
+    # so an unset link is honestly absent rather than invented at compose
+    # time. Additive: no existing column or row is touched.
+    (12, """
+ALTER TABLE tracks ADD COLUMN listen_url TEXT;
+"""),
+
+    # Song story / creative brief per release, plus first-class ownership.
+    # ``song_story`` is the operator's own account of the song (inspiration,
+    # meaning, themes, audience) used as source material when composing
+    # recipient-specific outreach; it is free text and defaults to NULL, so
+    # the writer can honestly say no story was provided rather than invent
+    # one. ``owner_user_id`` records which authenticated user uploaded the
+    # release; it is NULL for legacy/anonymous uploads (shared, single-
+    # operator behavior preserved) and is never exposed in the public track
+    # projection. Additive: no existing column or row is touched.
+    (13, """
+ALTER TABLE tracks ADD COLUMN song_story TEXT;
+ALTER TABLE tracks ADD COLUMN owner_user_id TEXT;
+"""),
+
+    # Release metadata (My Music). ``title`` and ``artist_name`` are the
+    # operator-authored identity of a release; ``genre`` is an optional
+    # classification. They let My Music create a release from metadata alone
+    # (no binary upload) while the legacy content-addressed blob columns stay
+    # intact for existing rows. All three default to NULL, so an existing
+    # upload is honestly "untitled" rather than mislabeled, and the read path
+    # falls back to the stored filename when no title was entered. Additive:
+    # no existing column or row is touched.
+    (14, """
+ALTER TABLE tracks ADD COLUMN title TEXT;
+ALTER TABLE tracks ADD COLUMN artist_name TEXT;
+ALTER TABLE tracks ADD COLUMN genre TEXT;
+"""),
+
+    # First-class ownership for outreach records, mirroring ``tracks``
+    # (schema v13). ``owner_user_id`` records which authenticated operator
+    # created/sent the outreach; it is NULL for legacy/anonymous records, so
+    # the historical shared single-operator behavior is preserved and those
+    # rows stay visible to everyone. Additive: no existing column or row is
+    # touched, and the value is never exposed in the public projection.
+    (15, """
+-- ensure outreach_messages exists (defensive)
+CREATE TABLE IF NOT EXISTS outreach_messages (
+    outreach_id TEXT PRIMARY KEY,
+    track_id TEXT,
+    dj_id TEXT,
+    station_key TEXT,
+    recipient TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    message TEXT NOT NULL,
+    from_email TEXT,
+    sharing TEXT,
+    status TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'local',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+ALTER TABLE outreach_messages ADD COLUMN owner_user_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_outreach_owner
+    ON outreach_messages(owner_user_id);
+"""),
+    (16, """
+CREATE TABLE IF NOT EXISTS dj_affiliations (
+    aff_id TEXT PRIMARY KEY,
+    dj_id TEXT NOT NULL REFERENCES djs(dj_id) ON DELETE CASCADE,
+    station_key TEXT,
+    station_name TEXT,
+    role TEXT,
+    source_url TEXT,
+    verification_status TEXT NOT NULL DEFAULT 'unverified',
+    evidence TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dj_affil_dj ON dj_affiliations(dj_id);
+CREATE INDEX IF NOT EXISTS idx_dj_affil_station ON dj_affiliations(station_key);
+"""),
+    # One-time OAuth sign-in handoff (mirror: postgres/0016). Holds a SHA-256
+    # hash of the code, never the code or a session token. A row is removed by
+    # the same statement that redeems it (DELETE ... RETURNING), so a replayed
+    # or concurrent redemption from another process gets nothing.
+    (17, """
+CREATE TABLE IF NOT EXISTS oauth_handoff (
+    code_hash  TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_handoff_expires
+    ON oauth_handoff(expires_at);
+"""),
+    (18, """
+CREATE TABLE IF NOT EXISTS industry_targets (
+    target_id        TEXT PRIMARY KEY,
+    category         TEXT NOT NULL CHECK (category IN (
+                       'playlist_curator',
+                       'music_blog',
+                       'label_ar',
+                       'festival_event',
+                       'influencer_creator',
+                       'other_target'
+                     )),
+    name             TEXT NOT NULL,
+    role             TEXT,
+    organization     TEXT,
+    platform         TEXT,
+    country          TEXT NOT NULL DEFAULT 'US',
+    state_or_region  TEXT,
+    city             TEXT,
+    genres           TEXT,
+    formats          TEXT,
+    source_urls      TEXT,
+    verification     TEXT,
+    discovered_at    TEXT,
+    last_observed_at TEXT,
+    first_stored_at  TEXT NOT NULL,
+    last_stored_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_industry_targets_category
+    ON industry_targets(category);
+CREATE INDEX IF NOT EXISTS idx_industry_targets_country
+    ON industry_targets(country);
+
+CREATE TABLE IF NOT EXISTS industry_target_channels (
+    target_id   TEXT NOT NULL REFERENCES industry_targets(target_id) ON DELETE CASCADE,
+    channel     TEXT NOT NULL CHECK (channel IN (
+                  'email', 'website', 'instagram', 'x', 'facebook',
+                  'youtube', 'spotify', 'submission_email', 'submission_page',
+                  'contact_page')),
+    value       TEXT NOT NULL,
+    source_url  TEXT NOT NULL,
+    verified_at TEXT,
+    PRIMARY KEY (target_id, channel, value)
+);
+CREATE INDEX IF NOT EXISTS idx_industry_target_channels_target
+    ON industry_target_channels(target_id);
+"""),
+    (19, """
+CREATE TABLE IF NOT EXISTS users (
+    user_id TEXT PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    name TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_login_at TEXT
+);
+CREATE TABLE IF NOT EXISTS stations (
+    identity_key TEXT PRIMARY KEY,
+    name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS djs (
+    dj_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL
+);
+ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN plan TEXT NOT NULL DEFAULT 'free' CHECK (plan IN ('free','pro','label'));
+ALTER TABLE users ADD COLUMN station_limit INTEGER NOT NULL DEFAULT 100;
+ALTER TABLE users ADD COLUMN dj_limit INTEGER NOT NULL DEFAULT 100;
+ALTER TABLE users ADD COLUMN industry_target_limit INTEGER NOT NULL DEFAULT 100;
+ALTER TABLE stations ADD COLUMN visibility_tier TEXT NOT NULL DEFAULT 'vault_only' CHECK (visibility_tier IN ('vault_only','free_pool','pro_pool'));
+ALTER TABLE stations ADD COLUMN assigned_user_id TEXT;
+ALTER TABLE djs ADD COLUMN visibility_tier TEXT NOT NULL DEFAULT 'vault_only' CHECK (visibility_tier IN ('vault_only','free_pool','pro_pool'));
+ALTER TABLE djs ADD COLUMN assigned_user_id TEXT;
+ALTER TABLE industry_targets ADD COLUMN visibility_tier TEXT NOT NULL DEFAULT 'vault_only' CHECK (visibility_tier IN ('vault_only','free_pool','pro_pool'));
+ALTER TABLE industry_targets ADD COLUMN assigned_user_id TEXT;
+UPDATE stations SET visibility_tier='free_pool' WHERE rowid IN (SELECT rowid FROM stations ORDER BY rowid LIMIT 100);
+UPDATE djs SET visibility_tier='free_pool' WHERE rowid IN (SELECT rowid FROM djs ORDER BY rowid LIMIT 100);
+UPDATE industry_targets SET visibility_tier='free_pool' WHERE rowid IN (SELECT rowid FROM industry_targets ORDER BY rowid LIMIT 100);
+UPDATE users SET is_admin=1, plan='label' WHERE LOWER(email)='mastermindscreativehq@gmail.com';
+CREATE TABLE IF NOT EXISTS discovery_requests (
+    request_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    user_email TEXT NOT NULL,
+    category TEXT NOT NULL,
+    genre TEXT,
+    region TEXT,
+    notes TEXT,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','fulfilled','declined')),
+    admin_notes TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_discovery_requests_user ON discovery_requests(user_id);
+CREATE INDEX IF NOT EXISTS idx_discovery_requests_status ON discovery_requests(status);
+"""),
+    # Phase 1: every privileged action leaves an attributable trail.
+    (20, """
+CREATE TABLE IF NOT EXISTS admin_audit_log (
+    audit_id     TEXT PRIMARY KEY,
+    actor_id     TEXT,
+    actor_email  TEXT,
+    action       TEXT NOT NULL,
+    target_type  TEXT,
+    target_id    TEXT,
+    before_state TEXT,
+    after_state  TEXT,
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit_log(created_at);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_action ON admin_audit_log(action);
+"""),
 ]
+
+
+def _apply_one_migration(conn: sqlite3.Connection, version: int, sql: str) -> None:
+    """Apply one migration atomically.
+
+    ``executescript()`` commits any open transaction before it runs and then
+    executes each statement in autocommit mode, so a surrounding ``with conn:``
+    cannot roll back a partially applied migration (a failure mid-way left the
+    early DDL applied while ``user_version`` stayed behind). Instead the script,
+    the version bump, and COMMIT run in one explicit transaction; any failure
+    rolls the whole migration back.
+
+    ``PRAGMA foreign_keys`` is a no-op inside a transaction, so table-rebuild
+    migrations that switch it off must do so BEFORE ``BEGIN``.
+    """
+    turn_fk_off = "foreign_keys=off" in sql.lower().replace(" ", "")
+    if turn_fk_off:
+        conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        conn.executescript(
+            "BEGIN IMMEDIATE;\n" + sql
+            + f"\nPRAGMA user_version={int(version)};\nCOMMIT;")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
 
 
 def apply_migrations(conn: sqlite3.Connection) -> int:
@@ -441,7 +744,13 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
     for version, sql in MIGRATIONS:
         if version <= current:
             continue
-        with conn:   # transactional migration
-            conn.executescript(sql)
-            conn.execute(f"PRAGMA user_version={int(version)}")
+        _apply_one_migration(conn, version, sql)
+    # Environment-provided admins are applied after DDL because SQLite SQL
+    # cannot portably read process environment variables.
+    from auth.admins import bootstrap_admin_emails
+    admins = set(bootstrap_admin_emails())
+    if admins:
+        marks = ",".join("?" for _ in admins)
+        conn.execute(f"UPDATE users SET is_admin=1, plan='label' WHERE LOWER(email) IN ({marks})", tuple(admins))
+        conn.commit()
     return conn.execute("PRAGMA user_version").fetchone()[0]

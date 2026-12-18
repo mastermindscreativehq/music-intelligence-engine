@@ -10,7 +10,7 @@
  * the value must resolve at build time (there is no runtime env in Vercel's
  * static output).
  */
-import { readFileSync, writeFileSync, mkdirSync, copyFileSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -28,31 +28,29 @@ const configured = process.env.MIE_API_BASE_URL || DEFAULT_API_BASE_URL;
 // credentials/auth hints are never needed (public backend).
 const base = configured.replace(/\/+$/, "");
 
-const TEXT_FILES = [
-  "index.html",
-  "css/app.css",
-  "js/app.js",
-  "js/api.js",
-  "js/basket.js",
-  "js/config.js",
-  "js/dom.js",
-  "js/router.js",
-  "js/views/list.js",
-  "js/views/station.js",
-  "js/views/tracks.js",
-  "js/views/outreach.js",
-  "js/views/outreachHistory.js",
-  "js/views/outreachRecords.js",
-  "js/views/dashboard.js",
-  "js/views/djProfile.js",
-  "js/views/djs.js",
-  "js/views/opportunities.js",
-  "js/views/stationLocation.js",
-  "js/views/status.js",
-  "js/draftGenerator.js",
-  "js/views/outreachModal.js",
-];
-const BINARY_FILES = [];
+// Every shipped asset is collected by walking the frontend tree, so a new
+// view can never be missing from the deploy (a hand-kept list broke
+// production at least four times). Build tooling, docs and the output
+// folder itself are skipped.
+const SHIPPED = /\.(html|css|js)$/;
+const SKIP = new Set(["dist", "scripts", "node_modules"]);
+
+export function shippedFiles(root = frontend, rel = "") {
+  const out = [];
+  for (const entry of readdirSync(join(root, rel), { withFileTypes: true })) {
+    const path = rel ? `${rel}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      if (!SKIP.has(entry.name) && !entry.name.startsWith(".")) {
+        out.push(...shippedFiles(root, path));
+      }
+    } else if (SHIPPED.test(entry.name)) {
+      out.push(path);
+    }
+  }
+  return out.sort();
+}
+
+const TEXT_FILES = shippedFiles();
 
 for (const rel of TEXT_FILES) {
   const src = join(frontend, rel);
@@ -61,9 +59,5 @@ for (const rel of TEXT_FILES) {
   const text = readFileSync(src, "utf8").replaceAll("__MIE_API_BASE_URL__", base);
   writeFileSync(dest, text);
 }
-for (const rel of BINARY_FILES) {
-  mkdirSync(dirname(join(dist, rel)), { recursive: true });
-  copyFileSync(join(frontend, rel), join(dist, rel));
-}
 
-console.log(`[inject-config] API base: ${base} -> ${dist}`);
+console.log(`[inject-config] API base: ${base} -> ${dist} (${TEXT_FILES.length} files)`);

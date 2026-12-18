@@ -24,8 +24,15 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from backend.routes import LIST_PARAMS, ROUTE_TABLE, dispatch
+from tests.entitlement_helpers import as_operator, operator_headers
+
+# Directory reads are entitlement-scoped (auth.entitlements); these tests
+# cover the data contract, so calls without explicit headers run as the
+# admin operator.
+dispatch = as_operator(dispatch)
 from backend.webapp import DEFAULT_STATIC_ROOT, create_server
 from database.schema import SCHEMA_VERSION
 from database.service import (
@@ -239,19 +246,23 @@ class TestRoutesDispatcher(unittest.TestCase):
         payload = ('{"records": [{"name": "QWER", '
                    '"website": "https://qwer.example/", "junk": 42}, 17],'
                    ' "source": "phase7"}').encode()
-        status, body = dispatch(self.storage, "POST", "/api/v1/ingest", {},
-                                payload)
-        self.assertEqual(status, 200)
-        self.assertEqual(body["data"]["records_accepted"], 1)
-        self.assertEqual(len(body["data"]["failures"]), 1)
+        # Ingestion is automation-only; the credential is supplied explicitly.
+        auth = {"Authorization": "Bearer phase7-automation"}
+        with mock.patch.dict(os.environ,
+                             {"MIE_AUTOMATION_TOKEN": "phase7-automation"}):
+            status, body = dispatch(self.storage, "POST", "/api/v1/ingest", {},
+                                    payload, headers=auth)
+            self.assertEqual(status, 200)
+            self.assertEqual(body["data"]["records_accepted"], 1)
+            self.assertEqual(len(body["data"]["failures"]), 1)
 
-        status, body = dispatch(self.storage, "POST", "/api/v1/ingest", {},
-                                b"{broken")
-        self.assertEqual((status, body["error"]["code"]),
-                         (400, "bad_request"))
-        status, body = dispatch(self.storage, "POST", "/api/v1/ingest", {},
-                                b'{"records": "not-a-list"}')
-        self.assertEqual(status, 400)
+            status, body = dispatch(self.storage, "POST", "/api/v1/ingest", {},
+                                    b"{broken", headers=auth)
+            self.assertEqual((status, body["error"]["code"]),
+                             (400, "bad_request"))
+            status, body = dispatch(self.storage, "POST", "/api/v1/ingest", {},
+                                    b'{"records": "not-a-list"}', headers=auth)
+            self.assertEqual(status, 400)
 
     def test_run_not_found(self):
         status, body = dispatch(self.storage, "GET", "/api/v1/runs/nope", {})
@@ -280,6 +291,7 @@ class TestWebappLive(unittest.TestCase):
                                      conflict_verification_report(),
                                      source="live")
         cls.key = normalize_intelligence_record(record)[1]
+        cls.operator = operator_headers(storage)
         cls.server = create_server(storage, "127.0.0.1", 0,
                                    static_root=FRONTEND)
         cls.port = cls.server.server_address[1]
@@ -293,9 +305,10 @@ class TestWebappLive(unittest.TestCase):
         cls.addClassCleanup(cls.server.server_close)
         cls.addClassCleanup(cls.server.shutdown)
 
-    def request(self, path, method="GET", data=None):
+    def request(self, path, method="GET", data=None, headers=None):
         url = f"http://127.0.0.1:{self.port}{path}"
-        req = urllib.request.Request(url, data=data, method=method)
+        req = urllib.request.Request(url, data=data, method=method,
+                                     headers=headers or {})
         try:
             with urllib.request.urlopen(req, timeout=10) as response:
                 return (response.status, dict(response.headers),
@@ -304,7 +317,7 @@ class TestWebappLive(unittest.TestCase):
             return (error.code, dict(error.headers), error.read())
 
     def get_json(self, path):
-        status, headers, body = self.request(path)
+        status, headers, body = self.request(path, headers=self.operator)
         import json
         return status, json.loads(body.decode("utf-8"))
 
@@ -358,8 +371,15 @@ class TestWebappLive(unittest.TestCase):
         payload = ('{"records": [{"name": "WEBAPP LIVE",'
                    '"website": "https://webapplive.example/"}],'
                    '"source": "phase7-live"}').encode()
-        status, headers, raw = self.request(
-            "/api/v1/ingest", method="POST", data=payload)
+        # Anonymous ingestion is refused; the automation credential is needed.
+        status, _, _ = self.request("/api/v1/ingest", method="POST",
+                                    data=payload)
+        self.assertEqual(status, 401)
+        with mock.patch.dict(os.environ,
+                             {"MIE_AUTOMATION_TOKEN": "phase7-live-automation"}):
+            status, headers, raw = self.request(
+                "/api/v1/ingest", method="POST", data=payload,
+                headers={"Authorization": "Bearer phase7-live-automation"})
         self.assertEqual(status, 200)
         import json
         body = json.loads(raw.decode("utf-8"))

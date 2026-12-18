@@ -11,6 +11,11 @@ The contract: intelligence goes IN as ``RadioIntelligenceRecord`` dicts
 (through the same validation gate), comes OUT as plain decoded dicts with
 FACT provenance verbatim and INFERENCE labels intact. Neither backend is
 allowed to reinterpret, promote, or drop evidence.
+
+Operator auth (users, sessions, OAuth CSRF state, connected Google/Gmail
+accounts) is a separate cross-backend surface: both storage classes also mix
+in :class:`database.auth_store.AuthStoreMixin`, whose ``auth_*`` methods speak
+one dialect-neutral SQL for SQLite and PostgreSQL alike.
 """
 
 from __future__ import annotations
@@ -32,9 +37,23 @@ class IntelligenceRepository(Protocol):
                       genre: str | None = ...,
                       format_filter: str | None = ...,
                       country: str | None = ...,
-                      min_confidence: float | None = ...,
-                      ) -> tuple[list[dict], int]:
-        """Filtered listing; returns (rows, total)."""
+                       min_confidence: float | None = ...,
+                       exclude_dev: bool = ...,
+                       exclude_quarantined: bool = ...,
+                       station_type: str | None = ...,
+                       category: str | None = ...,
+                       qualification_status: str | None = ...,
+                       review_status: str | None = ...,
+                       visibility: object = ...,
+                       ) -> tuple[list[dict], int] | tuple[list[dict], int, int] \
+                            | tuple[list[dict], int, int, int]:
+        """Filtered listing; returns (rows, total[, dev_excluded]).
+        When ``exclude_quarantined`` is set, stations whose post-fetch hard
+        gate verdict is ``needs_review``/``rejected`` are hidden (kept for
+        review, disabled from outreach), as are stations carrying an active
+        operator-audited ``raw_metadata.exclusion``. Nothing is ever deleted.
+        ``visibility`` (an ``auth.entitlements.Scope``) restricts the rows AND
+        every count to what one caller may see; omitted means unrestricted."""
         ...
 
     def get_station(self, identity_key: str) -> dict | None: ...
@@ -62,10 +81,6 @@ class IntelligenceRepository(Protocol):
         """
         ...
 
-    def get_discovery_job(self, run_id: str) -> dict | None:
-        """One stored automation discovery job run (or None)."""
-        ...
-
     def clone(self):
         """A new independent storage bound to the same database.
 
@@ -74,17 +89,29 @@ class IntelligenceRepository(Protocol):
         """
         ...
 
+    def get_discovery_job(self, run_id: str) -> dict | None:
+        """One stored automation discovery job run (or None)."""
+        ...
+
     # -- Phase 8: submission assets + link accessibility ----------------------
 
     def save_track(self, track: dict) -> dict:
         """Insert or update a track row; returns the stored projection.
 
         ``track_id`` ('sha256:<hex>') is the only asset identifier; no
-        filesystem paths cross this boundary.
+        filesystem paths cross this boundary. ``listen_url`` (official
+        listening URL) and ``song_story`` (operator's creative brief) are
+        operator-owned presentation fields, mutable alongside
+        status/reject_reason/notes. A mutable field ABSENT from the input is
+        carried forward from the existing row (an identical-byte re-upload
+        never wipes them); an explicit ``None`` clears it. ``owner_user_id``
+        is set on first upload when authenticated and preserved thereafter;
+        it is internal and never part of the public projection.
         """
         ...
 
-    def get_track(self, track_id: str) -> dict | None: ...
+    def get_track(self, track_id: str,
+                  owner_user_id: str | None = ...) -> dict | None: ...
     def delete_track(self, track_id: str) -> str | None:
         """Delete one stored asset record; returns the deleted id or None.
 
@@ -93,7 +120,8 @@ class IntelligenceRepository(Protocol):
         """
         ...
     def list_tracks(self, limit: int = ..., offset: int = ...,
-                    status: str | None = ...) -> tuple[list[dict], int]:
+                    status: str | None = ...,
+                    owner_user_id: str | None = ...) -> tuple[list[dict], int]:
         """Listing; returns (rows, total), newest first."""
         ...
 
@@ -109,10 +137,20 @@ class IntelligenceRepository(Protocol):
     # -- Phase 9: outreach records + attempt ledger ---------------------------
 
     def save_outreach(self, record: dict) -> dict:
-        """Insert or overwrite one outreach message row."""
+        """Insert or overwrite one outreach message row.
+
+        ``record`` may carry ``owner_user_id`` for the authenticated creator;
+        it is NULL for legacy/anonymous records.
+        """
         ...
 
-    def get_outreach(self, outreach_id: str) -> dict | None: ...
+    def get_outreach(self, outreach_id: str,
+                     owner_user_id: str | None = ...) -> dict | None:
+        """Fetch one record; when ``owner_user_id`` is given, a record owned
+        by a DIFFERENT user is treated as absent (legacy NULL rows remain
+        visible to all).
+        """
+        ...
 
     def delete_outreach(self, outreach_id: str) -> str | None:
         """Delete one outreach record; returns the deleted id or None.
@@ -123,8 +161,16 @@ class IntelligenceRepository(Protocol):
         ...
 
     def list_outreach(self, limit: int = ..., offset: int = ...,
-                      status: str | None = ...) -> tuple[list[dict], int]:
-        """Listing; returns (rows, total), newest first."""
+                      status: str | None = ...,
+                      exclude_dev: bool = ...,
+                      owner_user_id: str | None = ...) \
+            -> tuple[list[dict], int]:
+        """Listing; returns (rows, total), newest first.
+
+        With ``owner_user_id`` the listing shows that operator's records plus
+        legacy/anonymous rows (owner NULL). With ``exclude_dev`` the tuple
+        becomes ``(rows, visible_total, dev_fixtures_excluded)``.
+        """
         ...
 
     def append_outreach_attempt(self, outreach_id: str,
@@ -151,8 +197,13 @@ class IntelligenceRepository(Protocol):
                  has_contact: bool | None = ...,
                  sort: str | None = ...,
                  order: str | None = ...,
-                 exclude_dev: bool = ...,
-                 exclude_rejected: bool = ...) \
+                  affiliation: str | None = ...,
+                  verification_status: str | None = ...,
+                  review_status: str | None = ...,
+                  source: str | None = ...,
+                  exclude_dev: bool = ...,
+                  exclude_rejected: bool = ...,
+                  visibility: object = ...) \
             -> tuple[list[dict], int, int, int]:
         """Filtered DJ listing; returns (rows, total), default order by name.
 
@@ -180,6 +231,55 @@ class IntelligenceRepository(Protocol):
 
     def get_dj(self, dj_id: str) -> dict | None:
         """One DJ row (JSON columns decoded) or None."""
+        ...
+
+    def update_station_qualification(self, identity_key: str,
+                                     qualification: dict | None) -> bool:
+        """Persist (or clear) one station's post-fetch qualification verdict.
+
+Writes ``raw_metadata.qualification`` (keeping every other stored
+        fact) and touches ``last_stored_at``; ``None`` removes the key
+        (cleanup reversal). Rows are flagged — never deleted. Returns True
+        when the row existed.
+        """
+        ...
+
+    def set_station_exclusion(self, identity_key: str,
+                              exclusion: dict | None) -> bool:
+        """Persist (or clear) one station's operator-audited exclusion.
+
+        Writes ``raw_metadata.exclusion`` (keeping every other stored fact,
+        including ``raw_metadata.qualification``) and touches
+        ``last_stored_at``; ``None`` removes the key (reversal). The marker
+        is stored separately from ``qualification`` so requalification can
+        neither overwrite nor undo it. Rows are flagged — never deleted, and
+        no contact/submission/fetch/outreach row is touched. Returns True
+        when the row existed.
+        """
+        ...
+
+    def set_station_overrides(self, identity_key: str,
+                              overrides: dict | None) -> bool:
+        """Persist (or clear) operator field overrides for one station.
+
+        Writes ``raw_metadata.operator_overrides`` (keeping every other stored
+        fact, including ``exclusion`` and ``qualification``) and touches
+        ``last_stored_at``. Each entry stores structured metadata only —
+        ``value``, ``mode`` for lists, optional ``actor``, ``set_at``,
+        ``cleared_at``, and ``previous`` (the automated value snapshotted at
+        override time so releasing the lock restores it). There is no
+        free-form note field: station_detail publishes raw_metadata verbatim.
+
+        Only ``OVERRIDABLE_FIELDS`` are accepted; engine telemetry
+        (confidence, timestamps, evidence) can never be pinned. ``None`` for a
+        field clears that override and reinstates the snapshot; ``None`` for
+        the whole argument clears every override. Rows are flagged — never
+        deleted, and no contact/submission/fetch/outreach row is touched.
+        Returns True when the row existed.
+
+        Independent of ``set_station_exclusion``: exclusion controls listing
+        and selection visibility, overrides control which field values win.
+        """
         ...
 
     def get_dj_channels(self, dj_id: str) -> list[dict]:

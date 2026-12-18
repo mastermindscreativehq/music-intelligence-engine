@@ -1,8 +1,9 @@
 """Single-origin operator server: static frontend + JSON API (Phase 7).
 
 Serves the zero-dependency SPA in ``frontend/`` and the Phase 4-9 API
-under one origin so the operator UI needs no build step, no CDN, and no
-cross-origin configuration:
+under one origin so the operator UI needs no build step and no CDN. The
+same process also answers CORS for a separately hosted console (the Vercel
+build against a Railway API): see MIE_CORS_ORIGINS / MIE_FRONTEND_ORIGIN.
 
     python -m backend.webapp --dsn postgresql://... [--static frontend]
     python -m backend.webapp --db path/to/db.sqlite [--static frontend]
@@ -18,17 +19,23 @@ Security posture:
 - Only a small extension allow-list is served; dotfiles are never served.
 - Every response carries ``X-Content-Type-Options: nosniff``; API routes
   additionally send ``Cache-Control: no-store``.
+- Cross-origin requests from an allowed console origin (production default
+  plus ``MIE_CORS_ORIGINS``) carry the exact matched
+  ``Access-Control-Allow-Origin`` (never a wildcard) and OPTIONS preflight is
+  answered; the same-origin/local case sends no CORS header.
 - ``/api/v1/*`` dispatch is delegated to ``backend.routes`` (shared with
   the reference server), so behavior is identical across servers.
 
 Configuration uses CLI flags or environment variable NAMES only
-(MIE_PG_DSN / MIE_DATABASE_PATH / MIE_WEB_HOST / MIE_WEB_PORT). Values
-are never logged or echoed into responses.
+(MIE_PG_DSN / MIE_DATABASE_PATH / MIE_WEB_HOST / MIE_WEB_PORT /
+MIE_CORS_ORIGINS / MIE_FRONTEND_ORIGIN). Values are never logged or echoed
+into responses.
 """
 
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import sys
@@ -44,8 +51,15 @@ load_dotenv(
     verbose=False,
 )
 
-from backend.routes import dispatch
+from backend.routes import (
+    absolute_redirect,
+    console_origins,
+    dispatch,
+    oauth_error_target,
+    redirect_target,
+)
 
+from backend.storage_config import env_dsn, resolve_storage
 from database.service import PersistenceService
 from submissions import service as submission_service
 
@@ -85,22 +99,67 @@ def build_handler(service, static_root: Path, track_store=None,
         protocol_version = "HTTP/1.1"
 
         # -- plumbing ------------------------------------------------------
+        def _cors_origin(self) -> str | None:
+            """The request Origin, but only when it is an allowed console.
+
+            The console may be hosted on a different origin (Vercel) from this
+            API (Railway); returning the exact matched origin (never "*")
+            lets the browser read the response. A same-origin request sends no
+            Origin header, so nothing is added.
+            """
+            origin = (self.headers.get("Origin") or "").strip()
+            return origin if origin in console_origins() else None
+
         def _send(self, status: int, content_type: str, payload: bytes,
                   extra_headers: dict | None = None) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("X-Content-Type-Options", "nosniff")
+            cors = self._cors_origin()
+            if cors:
+                self.send_header("Access-Control-Allow-Origin", cors)
+                self.send_header("Vary", "Origin")
             if extra_headers:
                 for name, value in extra_headers.items():
                     self.send_header(name, value)
             self.end_headers()
             self.wfile.write(payload)
 
+        def do_OPTIONS(self):   # noqa: N802 (http.server API)
+            # CORS preflight for cross-origin console calls. Mirrors the
+            # FastAPI CORSMiddleware: only the Authorization/Content-Type/
+            # Accept headers the SPA actually sends, and the real methods.
+            self.send_response(204)
+            cors = self._cors_origin()
+            if cors:
+                self.send_header("Access-Control-Allow-Origin", cors)
+                self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods",
+                             "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers",
+                             "Content-Type, Accept, Authorization")
+            self.send_header("Access-Control-Max-Age", "600")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def _send_json(self, status: int, body: dict) -> None:
             payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
             self._send(status, "application/json; charset=utf-8", payload,
                        {"Cache-Control": "no-store"})
+
+        def _send_redirect(self, location: str) -> None:
+            # Top-level OAuth hop: tell the browser where the SPA lives. The
+            # tiny HTML body mirrors the Location header as a <meta> refresh
+            # so even a client that ignores 303 lands on the app.
+            safe = html.escape(location)
+            payload = (
+                '<!doctype html><html><head>'
+                f'<meta http-equiv="refresh" content="0; url={safe}">'
+                "</head><body>Redirecting…</body></html>"
+            ).encode("utf-8")
+            self._send(303, "text/html; charset=utf-8", payload,
+                       {"Location": location, "Cache-Control": "no-store"})
 
         def _read_body(self) -> bytes | None:
             length = int(self.headers.get("Content-Length") or 0)
@@ -142,8 +201,27 @@ def build_handler(service, static_root: Path, track_store=None,
                     "error": {"code": "route_not_found",
                               "message": f"no route for {path!r}"}})
 
-        do_PUT = do_POST
-        do_PATCH = do_POST
+        def do_PUT(self):   # noqa: N802 (http.server API)
+            parts = urlsplit(self.path)
+            path = unquote(parts.path)
+            if path == "/api/v1" or path.startswith("/api/v1/"):
+                self._api("PUT", path, parse_qs(parts.query))
+            else:
+                self._send_json(404, {
+                    "ok": False, "data": None,
+                    "error": {"code": "route_not_found",
+                              "message": f"no route for {path!r}"}})
+
+        def do_PATCH(self):   # noqa: N802 (http.server API)
+            parts = urlsplit(self.path)
+            path = unquote(parts.path)
+            if path == "/api/v1" or path.startswith("/api/v1/"):
+                self._api("PATCH", path, parse_qs(parts.query))
+            else:
+                self._send_json(404, {
+                    "ok": False, "data": None,
+                    "error": {"code": "route_not_found",
+                              "message": f"no route for {path!r}"}})
 
         # -- api -------------------------------------------------------------
         def _api(self, method: str, path: str, params: dict) -> None:
@@ -155,7 +233,17 @@ def build_handler(service, static_root: Path, track_store=None,
                     discover_fetcher=discover_fetcher,
                     headers=self.headers,
                     discovery_scheduler=discovery_scheduler)
-                self._send_json(status, body)
+                location = absolute_redirect(redirect_target(body))
+                if location is None and path == "/api/v1/auth/google/callback":
+                    # A top-level OAuth hop must always land back on the
+                    # console: turn a callback failure envelope into a
+                    # "/?oauth=error&reason=..." redirect instead of a JSON
+                    # screen the operator cannot recover from.
+                    location = absolute_redirect(oauth_error_target(body))
+                if location is not None:
+                    self._send_redirect(location)
+                else:
+                    self._send_json(status, body)
             except Exception:
                 self._send_json(500, {
                     "ok": False, "data": None,
@@ -213,22 +301,12 @@ def create_server(db_path, host: str, port: int,
 
 def build_storage(db_path: str | None = None,
                   pg_dsn: str | None = None):
-    """SQLite via --db/MIE_DATABASE_PATH; PostgreSQL via --dsn/MIE_PG_DSN.
+    """Delegates to ``backend.storage_config.resolve_storage``.
 
-    Precedence is deterministic: an explicit ``db_path`` ALWAYS wins over a
-    PostgreSQL DSN, so an operator who asks for a local SQLite database never
-    silently connects to PostgreSQL just because ``MIE_PG_DSN`` is present in
-    the environment. A configured DSN is used only when no local database was
-    requested.
+    A configured PostgreSQL DSN wins. SQLite is used only for intentional local
+    operation and is never used on a hosted deployment.
     """
-    if db_path:
-        from database.service import PersistenceService
-        return PersistenceService(db_path)
-    if pg_dsn:
-        from database.pg_store import PostgresStorage
-        return PostgresStorage(dsn=pg_dsn)
-    raise SystemExit(
-        "--db or MIE_DATABASE_PATH (or --dsn / MIE_PG_DSN) is required")
+    return resolve_storage(db_path=db_path, pg_dsn=pg_dsn)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -254,7 +332,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="directory containing index.html")
     args = parser.parse_args(argv)
 
-    storage = build_storage(args.db, args.dsn)
+    storage = resolve_storage(db_path=args.db,
+                              pg_dsn=args.dsn or env_dsn())
     server = create_server(storage, args.host, args.port,
                            Path(args.static))
     print(f"operator UI listening on http://{args.host}:{args.port}"

@@ -38,6 +38,9 @@ _SQL_IDENT_FULLMATCH = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 from discovery.events import get_logger, log_event
 from discovery.models import utc_now_iso
 
+from database.auth_store import AuthStoreMixin
+from auth.entitlements import scope_sql
+from database.vault_store import VaultStoreMixin
 from database.schema_migrations import apply_pg_migrations
 from database.service import (
     EVENT_INGESTION_COMPLETED,
@@ -48,11 +51,16 @@ from database.service import (
     PersistenceService,
     ValidationError,
     _merge_provenance,
+    _preserve_verified_readiness,
     contact_uid,
     load_records_file,
     normalize_intelligence_record,
     validate_intelligence_record,
     _dj_dev_fixture_exclusion_sql,
+    _OPERATOR_OVERRIDES_KEY,
+    _OVERRIDABLE_LISTS,
+    _OVERRIDABLE_SCALARS,
+    OVERRIDABLE_FIELDS,
     _outreach_dev_fixture_exclusion_sql,
 )
 
@@ -83,6 +91,32 @@ _DEV_OUTREACH_FIXTURE_EXCLUSION_SQL = _outreach_dev_fixture_exclusion_sql("%%")
 _DJ_REJECTED_SQL = (
     "COALESCE(verification::jsonb->'classification'->>'verdict', '') "
     "= 'rejected'")
+
+# Read-path exclusion for stations the post-fetch hard gate decided are not
+# (verifiably) radio stations. Mirror of database.service._STATION_QUARANTINED_SQL.
+_STATION_QUARANTINED_SQL = (
+    "COALESCE(raw_metadata::jsonb->'qualification'->>'verdict', '') "
+    "IN ('needs_review', 'rejected')")
+
+# Operator-audited exclusion, stored under ``raw_metadata.exclusion`` (see
+# ``PostgresStorage.set_station_exclusion``). Mirror of
+# database.service._STATION_EXCLUDED_SQL — a SEPARATE marker from
+# ``qualification``, so requalification can neither overwrite nor undo it.
+# Only the boolean ``active`` field is read here; the reason and audit-source
+# fields are provenance only.
+_STATION_EXCLUDED_SQL = (
+    "COALESCE(raw_metadata::jsonb->'exclusion'->>'active', 'false') "
+    "IN ('true', '1')")
+
+# Hidden from the normal listing AND from outreach/opportunity selection:
+# the post-fetch gate could not confirm the station, OR an operator excluded it.
+_STATION_HIDDEN_SQL = (
+    "(" + _STATION_QUARANTINED_SQL + " OR " + _STATION_EXCLUDED_SQL + ")")
+
+# Mirror of database.service._QUARANTINE_FILTER_VALUES: qualification filter
+# values that ask FOR quarantined rows, so that part of the hide is dropped.
+_QUARANTINE_FILTER_VALUES = (
+    "needs_review", "review", "needs-review", "rejected", "reject")
 
 _JSON = frozenset({
     "classification_evidence", "formats", "genres", "genre_evidence",
@@ -197,8 +231,22 @@ def _dj_channel_from_row(row: dict) -> dict:
     }
 
 
-class PostgresStorage:
+def _industry_target_from_row(row: dict) -> dict:
+    """Payload keys and JSON defaults identical to the SQLite backend."""
+    item = dict(row)
+    for column in ("genres", "formats", "source_urls"):
+        item[column] = _j(item[column], [])
+    item["verification"] = _j(item["verification"], {})
+    return item
+
+
+class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
     """PostgreSQL backend for the shared intelligence repository surface."""
+
+    # psycopg uses ``%s`` placeholders (sqlite3 uses ``?``); the shared auth
+    # SQL in database.auth_store is otherwise identical across both backends.
+    _AUTH_PLACEHOLDER = "%s"
+    _is_postgres = True
 
     # Statement/network guard: production connections are created with a
     # finite statement_timeout so a single slow or client-aborted query can
@@ -332,6 +380,15 @@ class PostgresStorage:
         timeouts) are recovered transparently instead of causing a first-
         request 500.
         """
+        with self._lock:
+            if self._in_privileged_transaction():
+                # Mid-transaction: never health-check or silently reconnect.
+                # A reconnect here would run the rest of the operation on a
+                # fresh connection and commit it without the statements
+                # already executed. Errors propagate to
+                # privileged_transaction(), which rolls the whole block back.
+                yield self._conn
+                return
         try:
             with self._lock:
                 self._ensure_connection()
@@ -339,6 +396,91 @@ class PostgresStorage:
         except Exception:
             self._recover_connection()
             raise
+
+    @contextmanager
+    def _write_block(self):
+        """One committed unit of work on the shared connection.
+
+        Commits when the block succeeds and rolls back when it raises. The
+        connection stays OPEN either way: psycopg's own ``with conn:`` also
+        closes the connection on exit, which forced a full reconnect
+        (TCP + TLS + session SETs) on the next call after every write, and
+        left an injected connection closed for good.
+
+        Inside ``privileged_transaction()`` it neither commits nor rolls back:
+        the enclosing transaction owns that decision, so a write made through
+        this helper can never commit half of an admin operation.
+
+        Call with ``self._lock`` held (every caller is).
+        """
+        if self._in_privileged_transaction():
+            yield self._conn
+            return
+        conn = self._conn
+        try:
+            yield conn
+        except BaseException:
+            try:
+                conn.rollback()
+            except Exception:
+                # Closing an uncommitted connection discards its work too.
+                self._recover_connection()
+            raise
+        try:
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                self._recover_connection()
+            raise
+
+    # -- auth persistence hooks (see database.auth_store.AuthStoreMixin) ------
+    # PostgreSQL routes every auth statement through _guard so a failed query
+    # recovers the shared connection instead of poisoning it for later calls.
+
+    def _auth_read_one(self, sql, params=()):
+        with self._guard() as conn:
+            row = conn.execute(sql, params).fetchone()
+        return dict(row) if row is not None else None
+
+    def _auth_read_all(self, sql, params=()):
+        with self._guard() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def _auth_write(self, sql, params=()) -> int:
+        with self._guard() as conn, self._write_block():
+            return conn.execute(sql, params).rowcount
+
+    def _auth_write_returning(self, sql, params=()):
+        with self._guard() as conn, self._write_block():
+            row = conn.execute(sql, params).fetchone()
+            return dict(row) if row is not None else None
+
+    # -- privileged transactions (see AuthStoreMixin.privileged_transaction) --
+    # psycopg runs with autocommit off, so every statement of the block joins
+    # one server transaction; it is committed once, or rolled back on error.
+
+    def _privileged_tx_begin(self) -> None:
+        self._ensure_connection()
+        # Settle anything an earlier code path left uncommitted, so it is
+        # neither folded into nor undone by this operation.
+        self._conn.commit()
+
+    def _privileged_tx_commit(self) -> None:
+        try:
+            self._conn.commit()
+        except Exception:
+            self._recover_connection()
+            raise
+
+    def _privileged_tx_rollback(self) -> None:
+        try:
+            self._conn.rollback()
+        except Exception:
+            # Closing an uncommitted connection discards its transaction too.
+            self._recover_connection()
 
     # -- ingestion -------------------------------------------------------------
 
@@ -352,7 +494,7 @@ class PostgresStorage:
                   run_id=report.run_id, count=len(records), source=source)
         with self._lock:
             self._ensure_connection()
-            with self._conn:
+            with self._write_block():
                 cur = self._conn.cursor()
                 cur.execute(
                     "INSERT INTO ingestion_runs(run_id, source, started_at) "
@@ -395,15 +537,18 @@ class PostgresStorage:
                     (stable_id,))
         row = cur.fetchone()
         existing = _org_from_row(row) if row else None
-        merged = PersistenceService._merge_station_row(existing, clean, now)
+        preserve = _preserve_verified_readiness(existing, clean)
+        merged = PersistenceService._merge_station_row(
+            existing, clean, now, preserve_verified=preserve)
         self._upsert_org(cur, stable_id, kind, merged)
         self._sync_facts(cur, stable_id, clean.get("emails") or [],
                          table="organization_emails")
         self._sync_facts(cur, stable_id, clean.get("phone_numbers") or [],
                          table="organization_phones")
         report.contacts_upserted += self._upsert_contacts(
-            cur, stable_id, clean.get("contacts") or [], now)
-        if clean.get("submission") is not None:
+            cur, stable_id, clean.get("contacts") or [], now,
+            reconcile=not preserve)
+        if PersistenceService._should_upsert_submission(existing, clean):
             self._upsert_submission(cur, stable_id, clean["submission"], now)
             report.submissions_stored += 1
         self._replace_fetches(cur, stable_id, clean.get("fetches") or [])
@@ -452,7 +597,7 @@ class PostgresStorage:
                 (stable_id, str(value), _dumps(fact)))
 
     def _upsert_contacts(self, cur, stable_id: str, contacts: list[dict],
-                         now: str) -> int:
+                         now: str, *, reconcile: bool = True) -> int:
         count = 0
         incoming_uids: list[str] = []
         for contact in contacts:
@@ -510,8 +655,11 @@ class PostgresStorage:
         # partial/empty intake (fetch failure, robots-blocked page, budget
         # limit) must NEVER erase previously stored contact facts; if the
         # intake genuinely has zero contacts it simply leaves the stored set
-        # untouched. Mirrors PersistenceService._upsert_contacts exactly.
-        if incoming_uids:
+        # untouched. On a transient re-observation of an already verified
+        # station (``reconcile=False``) no deletion runs at all: the partial
+        # fresh set is not authoritative. Mirrors
+        # PersistenceService._upsert_contacts exactly.
+        if incoming_uids and reconcile:
             cur.execute(
                 "DELETE FROM contacts WHERE identity_key=%s "
                 "AND contact_uid != ALL(%s::text[])",
@@ -548,6 +696,62 @@ class PostgresStorage:
 
     # -- read side ---------------------------------------------------------------
 
+    def list_stations_audit(self, limit: int = 500, offset: int = 0) \
+            -> tuple[list[dict], int]:
+        """Return only columns required by the read-only discovery audit."""
+        with self._guard() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) AS n FROM organizations")
+            total = int(cur.fetchone()["n"])
+            cur.execute(
+                """SELECT identity_key, name, website, domain, identity_kind,
+                        status, first_stored_at,
+                        COALESCE(raw_metadata::jsonb->'qualification'->>'verdict','')
+                            AS qualification_verdict,
+                        COALESCE(raw_metadata::jsonb->'exclusion'->>'active','false')
+                            AS exclusion_active,
+                        (source_urls IS NOT NULL AND source_urls <> '[]'::jsonb)
+                            AS has_source_urls
+                   FROM organizations
+                  ORDER BY identity_key
+                  LIMIT %s OFFSET %s""", (int(limit), int(offset)))
+            rows = []
+            for row in cur.fetchall():
+                rows.append({
+                    "identity_key": row["identity_key"],
+                    "name": row["name"], "website": row["website"],
+                    "domain": row["domain"],
+                    "identity_kind": row["identity_kind"],
+                    "status": row["status"],
+                    "source_urls": ["__present__"]
+                        if row["has_source_urls"] else [],
+                    "raw_metadata": {
+                        "qualification": {"verdict": row["qualification_verdict"]},
+                        "exclusion": {"active": row["exclusion_active"]},
+                    },
+                    "first_stored_at": row["first_stored_at"],
+                })
+        return rows, total
+
+    def audit_station_visibility(self) -> tuple[int, int, int]:
+        """Count the audit listing buckets without sorting or selecting rows."""
+        visible_sql = (
+            f"({_DEV_FIXTURE_EXCLUSION_SQL}) AND "
+            f"NOT ({_STATION_HIDDEN_SQL})")
+        with self._guard() as conn:
+            cur = conn.cursor()
+            cur.execute(f"SELECT COUNT(*) AS n FROM organizations WHERE {visible_sql}")
+            visible = int(cur.fetchone()["n"])
+            cur.execute(
+                f"SELECT COUNT(*) AS n FROM organizations "
+                f"WHERE NOT ({_DEV_FIXTURE_EXCLUSION_SQL})")
+            fixtures = int(cur.fetchone()["n"])
+            cur.execute(
+                f"SELECT COUNT(*) AS n FROM organizations "
+                f"WHERE ({_STATION_HIDDEN_SQL})")
+            hidden = int(cur.fetchone()["n"])
+        return visible, fixtures, hidden
+
     def list_stations(self, limit: int = 50, offset: int = 0,
                       q: str | None = None,
                       status: str | None = None,
@@ -555,15 +759,34 @@ class PostgresStorage:
                       format_filter: str | None = None,
                       country: str | None = None,
                       min_confidence: float | None = None,
-                      exclude_dev: bool = False
-                      ) -> tuple[list[dict], int] | tuple[list[dict], int, int]:
+                      exclude_dev: bool = False,
+                      exclude_quarantined: bool = False,
+                      station_type: str | None = None,
+                      category: str | None = None,
+                      qualification_status: str | None = None,
+                      review_status: str | None = None,
+                      visibility=None
+                      ) -> tuple[list[dict], int] | tuple[list[dict], int, int] \
+                            | tuple[list[dict], int, int, int]:
         clauses, params = [], []
+
+        # Entitlement scope (auth.entitlements): part of the BASE clauses, so
+        # totals and every excluded-count are scoped to what the caller may see.
+        _vis = scope_sql(visibility, "%s", "organizations")
+        if _vis is not None:
+            clauses.append(_vis[0])
+            params.extend(_vis[1])
         if q:
             clauses.append("name ILIKE %s")
             params.append(f"%{q}%")
         if status:
             clauses.append("status = %s")
             params.append(status)
+        if station_type or category:
+            st = (station_type or category)
+            clauses.append("(LOWER(COALESCE(station_type,'')) = LOWER(%s) OR LOWER(COALESCE(station_type,'')) ILIKE %s)")
+            params.append(st)
+            params.append(f"%{st}%")
         if genre:
             clauses.append("genres::text ILIKE %s")
             params.append(f"%{genre}%")
@@ -571,42 +794,100 @@ class PostgresStorage:
             clauses.append("formats::text ILIKE %s")
             params.append(f"%{format_filter}%")
         if country:
-            clauses.append("country = %s")
+            clauses.append("LOWER(COALESCE(country,'')) = LOWER(%s)")
             params.append(country)
         if min_confidence is not None:
             clauses.append("confidence_score >= %s")
             params.append(float(min_confidence))
+        if qualification_status:
+            qs = str(qualification_status).strip().lower()
+            if qs in ('qualified', 'qual'):
+                clauses.append("COALESCE(raw_metadata::jsonb->'qualification'->>'verdict','') = 'qualified'")
+            elif qs in ('needs_review', 'review', 'needs-review'):
+                clauses.append("COALESCE(raw_metadata::jsonb->'qualification'->>'verdict','') = 'needs_review'")
+            elif qs in ('rejected', 'reject'):
+                clauses.append("COALESCE(raw_metadata::jsonb->'qualification'->>'verdict','') = 'rejected'")
+            else:
+                clauses.append("COALESCE(raw_metadata::jsonb->'qualification'->>'verdict','') ILIKE %s")
+                params.append(f"%{qs}%")
+        if review_status:
+            rs = str(review_status).strip().lower()
+            if rs in ('needs_review', 'review'):
+                clauses.append("COALESCE(raw_metadata::jsonb->'qualification'->>'verdict','') = 'needs_review'")
+            elif rs in ('reviewed', 'done'):
+                clauses.append("COALESCE(raw_metadata::jsonb->'qualification'->>'verdict','') <> 'needs_review'")
+            elif rs in ('excluded',):
+                clauses.append("COALESCE(raw_metadata::jsonb->'exclusion'->>'active','false') IN ('true','1')")
+            else:
+                clauses.append("(COALESCE(raw_metadata::jsonb->'qualification'->>'verdict','') ILIKE %s OR COALESCE(raw_metadata::jsonb->'exclusion'->>'active','false') ILIKE %s)")
+                params.extend([f"%{rs}%", f"%{rs}%"])
         base_where = " AND ".join(clauses)
         where = f"WHERE {base_where}" if base_where else ""
+
+        # Mirror of the SQLite filter: an explicit quarantine filter or an
+        # explicit "excluded" review filter drops only its own part of the hide.
+        qs_norm = str(qualification_status or "").strip().lower()
+        rs_norm = str(review_status or "").strip().lower()
+        hide_parts = []
+        if exclude_quarantined:
+            if qs_norm not in _QUARANTINE_FILTER_VALUES \
+                    and rs_norm not in ("needs_review", "review"):
+                hide_parts.append(_STATION_QUARANTINED_SQL)
+            if rs_norm != "excluded":
+                hide_parts.append(_STATION_EXCLUDED_SQL)
+        hide_sql = " OR ".join(hide_parts)
+
+        visible_clauses = list(clauses)
         if exclude_dev:
-            dev_clause = "(" + _DEV_FIXTURE_EXCLUSION_SQL + ")"
-            dev_where = (f"WHERE {base_where} AND {dev_clause}"
-                         if base_where else f"WHERE {dev_clause}")
-            with self._guard() as conn:
-                cur = conn.cursor()
-                cur.execute(f"SELECT COUNT(*) AS n FROM organizations {dev_where}",
-                            params)
-                visible_total = int(cur.fetchone()["n"])
-                cur.execute(f"SELECT COUNT(*) AS n FROM organizations {where}",
-                            params)
-                full_total = int(cur.fetchone()["n"])
-                cur.execute(
-                    f"SELECT * FROM organizations {dev_where} "
-                    "ORDER BY lower(name), identity_key LIMIT %s OFFSET %s",
-                    [*params, int(limit), int(offset)])
-                rows = [_org_from_row(r) for r in cur.fetchall()]
-            return rows, visible_total, full_total - visible_total
+            visible_clauses.append("(" + _DEV_FIXTURE_EXCLUSION_SQL + ")")
+        if hide_sql:
+            visible_clauses.append("NOT (" + hide_sql + ")")
+        visible_where = (
+            "WHERE " + " AND ".join(visible_clauses)
+            if visible_clauses else "")
+
         with self._guard() as conn:
             cur = conn.cursor()
             cur.execute(f"SELECT COUNT(*) AS n FROM organizations {where}",
                         params)
-            total = int(cur.fetchone()["n"])
+            full_total = int(cur.fetchone()["n"])
             cur.execute(
-                f"SELECT * FROM organizations {where} "
+                f"SELECT COUNT(*) AS n FROM organizations {visible_where}",
+                params)
+            visible_total = int(cur.fetchone()["n"])
+            cur.execute(
+                f"SELECT * FROM organizations {visible_where} "
                 "ORDER BY lower(name), identity_key LIMIT %s OFFSET %s",
                 [*params, int(limit), int(offset)])
             rows = [_org_from_row(r) for r in cur.fetchall()]
-        return rows, total
+            dev_excluded = 0
+            if exclude_dev:
+                dev_where = (
+                    f"WHERE {base_where} AND NOT ({_DEV_FIXTURE_EXCLUSION_SQL})"
+                    if base_where
+                    else f"WHERE NOT ({_DEV_FIXTURE_EXCLUSION_SQL})")
+                cur.execute(
+                    f"SELECT COUNT(*) AS n FROM organizations {dev_where}",
+                    params)
+                dev_excluded = int(cur.fetchone()["n"])
+            quarantined_excluded = 0
+            if hide_sql:
+                q_where = (
+                    f"WHERE {base_where} AND ({hide_sql})"
+                    if base_where
+                    else f"WHERE ({hide_sql})")
+                cur.execute(
+                    f"SELECT COUNT(*) AS n FROM organizations {q_where}",
+                    params)
+                quarantined_excluded = int(cur.fetchone()["n"])
+        if exclude_dev and exclude_quarantined:
+            return rows, int(visible_total), int(dev_excluded), \
+                int(quarantined_excluded)
+        if exclude_quarantined:
+            return rows, int(visible_total), int(quarantined_excluded)
+        if exclude_dev:
+            return rows, int(visible_total), int(dev_excluded)
+        return rows, int(visible_total)
 
     def get_station(self, identity_key: str) -> dict | None:
         with self._guard() as conn:
@@ -672,7 +953,7 @@ class PostgresStorage:
         dict_records = [r for r in records if isinstance(r, dict)]
         with self._lock:
             self._ensure_connection()
-            with self._conn:
+            with self._write_block():
                 cur = self._conn.cursor()
                 cur.execute(
                     "INSERT INTO verification_runs(run_id, started_at, "
@@ -856,6 +1137,45 @@ class PostgresStorage:
             "completed_at": row["completed_at"] or None,
         }
 
+    def list_discovery_jobs(self, limit: int = 200) -> list[dict]:
+        """Newest-first stored discovery job runs (read-only, for audit)."""
+        with self._lock:
+            self._ensure_connection()
+            cur = self._conn.cursor()
+            cur.execute(
+                "SELECT * FROM discovery_jobs ORDER BY started_at DESC, "
+                "run_id DESC LIMIT %s", (int(limit),))
+            rows = cur.fetchall()
+            self._conn.commit()
+        return [{
+            "run_id": row["run_id"],
+            "organization_type": row["organization_type"],
+            "provider": row["provider"],
+            "status": row["status"],
+            "queries_run": int(row["queries_run"]),
+            "candidates_found": int(row["candidates_found"]),
+            "records_ingested": int(row["records_ingested"]),
+            "duplicates": int(row["duplicates"]),
+            "failures": int(row["failures"]),
+            "error": row["error_message"],
+            "started_at": row["started_at"],
+            "completed_at": row["completed_at"] or None,
+        } for row in rows]
+
+    def list_ingestion_runs(self, limit: int = 200) -> list[dict]:
+        """Newest-first ingestion runs with their source (read-only, audit)."""
+        with self._lock:
+            self._ensure_connection()
+            cur = self._conn.cursor()
+            cur.execute(
+                "SELECT run_id, source, started_at, completed_at, "
+                "records_accepted, records_failed FROM ingestion_runs "
+                "ORDER BY started_at DESC, run_id DESC LIMIT %s",
+                (int(limit),))
+            rows = cur.fetchall()
+            self._conn.commit()
+        return [dict(row) for row in rows]
+
     # -- submission assets + link accessibility (Phase 8) -----------------------
 
     @staticmethod
@@ -869,35 +1189,62 @@ class PostgresStorage:
             "status": row["status"],
             "reject_reason": row["reject_reason"],
             "notes": row["notes"],
+            "title": row["title"],
+            "artist_name": row["artist_name"],
+            "genre": row["genre"],
+            "listen_url": row["listen_url"],
+            "song_story": row["song_story"],
+            "owner_user_id": row["owner_user_id"],
             "created_at": str(row["created_at"]),
             "updated_at": str(row["updated_at"]),
         }
 
     def save_track(self, track: dict) -> dict:
+        """Insert or update one track row (mirrors the SQLite repository).
+
+        A mutable field ABSENT from *track* is carried forward from the
+        existing row, so an identical-byte re-upload never wipes the
+        operator's listening URL or song story; an explicitly-present
+        ``None`` clears it. ``owner_user_id`` is set on first upload and
+        preserved thereafter.
+        """
         now = utc_now_iso()
         with self._lock:
             self._ensure_connection()
-            with self._conn:
+            with self._write_block():
                 cur = self._conn.cursor()
-                cur.execute(
-                    "SELECT created_at FROM tracks WHERE track_id=%s",
-                    (track["track_id"],))
+                cur.execute("SELECT * FROM tracks WHERE track_id=%s",
+                            (track["track_id"],))
                 existing = cur.fetchone()
+
+                def _keep(key):
+                    if key in track:
+                        return track[key]
+                    return existing[key] if existing else None
+
                 created = existing["created_at"] if existing \
                     else str(track.get("created_at") or now)
                 cur.execute(
                     """
                     INSERT INTO tracks(track_id, sha256, original_filename,
                                        size_bytes, content_type, status,
-                                       reject_reason, notes,
-                                       created_at, updated_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                       reject_reason, notes, title,
+                                       artist_name, genre, listen_url,
+                                       song_story, owner_user_id, created_at,
+                                       updated_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT(track_id) DO UPDATE SET
                         original_filename=EXCLUDED.original_filename,
                         content_type=EXCLUDED.content_type,
                         status=EXCLUDED.status,
                         reject_reason=EXCLUDED.reject_reason,
                         notes=EXCLUDED.notes,
+                        title=EXCLUDED.title,
+                        artist_name=EXCLUDED.artist_name,
+                        genre=EXCLUDED.genre,
+                        listen_url=EXCLUDED.listen_url,
+                        song_story=EXCLUDED.song_story,
+                        owner_user_id=EXCLUDED.owner_user_id,
                         updated_at=EXCLUDED.updated_at
                     """,
                     (track["track_id"], track["sha256"],
@@ -905,24 +1252,38 @@ class PostgresStorage:
                      int(track["size_bytes"]),
                      track.get("content_type") or "audio/mpeg",
                      track["status"], track.get("reject_reason"),
-                     track.get("notes"), created,
+                     track.get("notes"), _keep("title"), _keep("artist_name"),
+                     _keep("genre"), _keep("listen_url"),
+                     _keep("song_story"), _keep("owner_user_id"), created,
                      str(track.get("updated_at") or now)))
         return self.get_track(track["track_id"])
 
-    def get_track(self, track_id: str) -> dict | None:
+    def get_track(self, track_id: str,
+                  owner_user_id: str | None = None) -> dict | None:
         with self._lock:
             cur = self._conn.cursor()
             cur.execute("SELECT * FROM tracks WHERE track_id=%s",
                         (track_id,))
             row = cur.fetchone()
-        return self._track_from_row(row) if row else None
+        record = self._track_from_row(row) if row else None
+        if record is not None and owner_user_id:
+            owner = record.get("owner_user_id")
+            if owner and owner != owner_user_id:
+                return None
+        return record
 
     def list_tracks(self, limit: int = 50, offset: int = 0,
-                    status: str | None = None) -> tuple[list[dict], int]:
+                    status: str | None = None,
+                    owner_user_id: str | None = None
+                    ) -> tuple[list[dict], int]:
         clauses, params = [], []
         if status:
             clauses.append("status = %s")
             params.append(status)
+        if owner_user_id:
+            # This operator's records plus legacy/anonymous (owner NULL) rows.
+            clauses.append("(owner_user_id = %s OR owner_user_id IS NULL)")
+            params.append(owner_user_id)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._lock:
             self._ensure_connection()
@@ -944,14 +1305,15 @@ class PostgresStorage:
         """
         with self._lock:
             self._ensure_connection()
-            cur = self._conn.cursor()
-            cur.execute("DELETE FROM tracks WHERE track_id=%s", (track_id,))
+            with self._write_block():
+                cur = self._conn.cursor()
+                cur.execute("DELETE FROM tracks WHERE track_id=%s", (track_id,))
         return track_id if cur.rowcount else None
 
     def record_link_check(self, identity_key: str, entry: dict) -> None:
         with self._lock:
             self._ensure_connection()
-            with self._conn:
+            with self._write_block():
                 cur = self._conn.cursor()
                 cur.execute(
                     "INSERT INTO submission_link_checks(identity_key, url, "
@@ -1007,6 +1369,7 @@ class PostgresStorage:
             "sharing": _j(row["sharing"], None),
             "status": row["status"],
             "provider": row["provider"],
+            "owner_user_id": row["owner_user_id"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -1016,15 +1379,18 @@ class PostgresStorage:
         now = utc_now_iso()
         with self._lock:
             self._ensure_connection()
-            with self._conn:
+            with self._write_block():
                 cur = self._conn.cursor()
                 cur.execute(
-                    "SELECT created_at FROM outreach_messages "
+                    "SELECT * FROM outreach_messages "
                     "WHERE outreach_id=%s",
                     (record["outreach_id"],))
                 existing = cur.fetchone()
                 created = existing["created_at"] if existing \
                     else str(record.get("created_at") or now)
+                owner = record["owner_user_id"] \
+                    if "owner_user_id" in record \
+                    else (existing["owner_user_id"] if existing else None)
                 cur.execute(
                     """
                     INSERT INTO outreach_messages(
@@ -1033,10 +1399,11 @@ class PostgresStorage:
                         email, source_url, outreach_class, submission_url,
                         target_type, track_id, track, context,
                         subject, message, from_email, sharing,
-                        status, provider, created_at, updated_at)
+                        status, provider, created_at, updated_at,
+                        owner_user_id)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                             %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s,
-                            %s::jsonb, %s, %s, %s, %s)
+                            %s::jsonb, %s, %s, %s, %s, %s)
                     ON CONFLICT(outreach_id) DO UPDATE SET
                         contact_uid=EXCLUDED.contact_uid,
                         identity_key=EXCLUDED.identity_key,
@@ -1057,6 +1424,7 @@ class PostgresStorage:
                         sharing=EXCLUDED.sharing,
                         status=EXCLUDED.status,
                         provider=EXCLUDED.provider,
+                        owner_user_id=EXCLUDED.owner_user_id,
                         updated_at=EXCLUDED.updated_at
                     """,
                     (record["outreach_id"], record.get("contact_uid"),
@@ -1073,10 +1441,11 @@ class PostgresStorage:
                      record.get("from_email"),
                      _dumps(record.get("sharing")),
                      record["status"], record.get("provider") or "local",
-                     created, str(record.get("updated_at") or now)))
+                     created, str(record.get("updated_at") or now), owner))
         return self.get_outreach(record["outreach_id"])
 
-    def get_outreach(self, outreach_id: str) -> dict | None:
+    def get_outreach(self, outreach_id: str,
+                     owner_user_id: str | None = None) -> dict | None:
         with self._lock:
             self._ensure_connection()
             cur = self._conn.cursor()
@@ -1084,16 +1453,25 @@ class PostgresStorage:
                 "SELECT * FROM outreach_messages WHERE outreach_id=%s",
                 (outreach_id,))
             row = cur.fetchone()
-        return self._outreach_from_row(row) if row else None
+        record = self._outreach_from_row(row) if row else None
+        if record is not None and owner_user_id:
+            owner = record.get("owner_user_id")
+            if owner and owner != owner_user_id:
+                return None
+        return record
 
     def list_outreach(self, limit: int = 50, offset: int = 0,
                       status: str | None = None,
-                      exclude_dev: bool = False
+                      exclude_dev: bool = False,
+                      owner_user_id: str | None = None
                       ) -> tuple[list[dict], int] | tuple[list[dict], int, int]:
         clauses, params = [], []
         if status:
             clauses.append("status = %s")
             params.append(status)
+        if owner_user_id:
+            clauses.append("(owner_user_id = %s OR owner_user_id IS NULL)")
+            params.append(owner_user_id)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         if exclude_dev:
             dev_clause = "(" + _DEV_OUTREACH_FIXTURE_EXCLUSION_SQL + ")"
@@ -1134,7 +1512,7 @@ class PostgresStorage:
                                 attempt: dict) -> None:
         with self._lock:
             self._ensure_connection()
-            with self._conn:
+            with self._write_block():
                 cur = self._conn.cursor()
                 cur.execute(
                     "INSERT INTO outreach_attempts(outreach_id, event, "
@@ -1148,7 +1526,7 @@ class PostgresStorage:
                             at: str | None = None) -> None:
         with self._lock:
             self._ensure_connection()
-            with self._conn:
+            with self._write_block():
                 cur = self._conn.cursor()
                 cur.execute(
                     "UPDATE outreach_messages SET status=%s, updated_at=%s "
@@ -1179,13 +1557,67 @@ class PostgresStorage:
         """
         with self._lock:
             self._ensure_connection()
-            cur = self._conn.cursor()
-            cur.execute(
-                "DELETE FROM outreach_messages WHERE outreach_id=%s",
-                (outreach_id,))
+            with self._write_block():
+                cur = self._conn.cursor()
+                cur.execute(
+                    "DELETE FROM outreach_messages WHERE outreach_id=%s",
+                    (outreach_id,))
         return outreach_id if cur.rowcount else None
 
     # -- Phase 4: DJ intelligence ---------------------------------------------
+
+    def list_djs_audit(self, limit: int = 500, offset: int = 0) \
+            -> tuple[list[dict], int]:
+        """Return only columns required by the read-only discovery audit."""
+        with self._guard() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) AS n FROM djs")
+            total = int(cur.fetchone()["n"])
+            cur.execute(
+                """SELECT dj_id, name, station_name, platform, first_stored_at,
+                        COALESCE(verification::jsonb->'classification'->>'verdict','')
+                            AS classification_verdict,
+                        COALESCE(verification::jsonb->>'discovered_from','')
+                            AS discovered_from,
+                        COALESCE(verification::jsonb->>'fixture','false')
+                            AS fixture,
+                        (source_urls IS NOT NULL AND source_urls <> '[]'::jsonb)
+                            AS has_source_urls
+                   FROM djs
+                  ORDER BY dj_id
+                  LIMIT %s OFFSET %s""", (int(limit), int(offset)))
+            rows = [{
+                "dj_id": row["dj_id"], "name": row["name"],
+                "station_name": row["station_name"],
+                "platform": row["platform"],
+                "source_urls": ["__present__"]
+                    if row["has_source_urls"] else [],
+                "verification": {
+                    "classification": {"verdict": row["classification_verdict"]},
+                    "discovered_from": row["discovered_from"],
+                    "fixture": row["fixture"] == "true",
+                },
+                "first_stored_at": row["first_stored_at"],
+            } for row in cur.fetchall()]
+        return rows, total
+
+    def audit_dj_visibility(self) -> tuple[int, int, int]:
+        """Count the DJ audit listing buckets without sorting or selecting rows."""
+        with self._guard() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"SELECT COUNT(*) AS n FROM djs WHERE "
+                f"({_DEV_DJ_FIXTURE_EXCLUSION_SQL}) AND "
+                f"NOT ({_DJ_REJECTED_SQL})")
+            visible = int(cur.fetchone()["n"])
+            cur.execute(
+                f"SELECT COUNT(*) AS n FROM djs "
+                f"WHERE NOT ({_DEV_DJ_FIXTURE_EXCLUSION_SQL})")
+            fixtures = int(cur.fetchone()["n"])
+            cur.execute(
+                f"SELECT COUNT(*) AS n FROM djs WHERE {_DJ_REJECTED_SQL}")
+            rejected = int(cur.fetchone()["n"])
+        return visible, fixtures, rejected
 
     def list_djs(self, limit: int = 50, offset: int = 0,
                  q: str | None = None,
@@ -1199,10 +1631,22 @@ class PostgresStorage:
                  sort: str | None = None,
                  order: str | None = None,
                  exclude_dev: bool = False,
-                 exclude_rejected: bool = False
+                 exclude_rejected: bool = False,
+                 affiliation: str | None = None,
+                 verification_status: str | None = None,
+                 review_status: str | None = None,
+                 source: str | None = None,
+                 visibility=None
                  ) -> tuple[list[dict], int] | tuple[list[dict], int, int] \
                    | tuple[list[dict], int, int, int]:
         clauses, params = [], []
+
+        # Entitlement scope (auth.entitlements): part of the BASE clauses, so
+        # totals and every excluded-count are scoped to what the caller may see.
+        _vis = scope_sql(visibility, "%s", "djs")
+        if _vis is not None:
+            clauses.append(_vis[0])
+            params.extend(_vis[1])
         if q:
             clauses.append(
                 "(lower(name) ILIKE lower(%s) "
@@ -1237,6 +1681,61 @@ class PostgresStorage:
         if platform:
             clauses.append("lower(coalesce(platform,'')) ILIKE lower(%s)")
             params.append(f"%{platform}%")
+        if affiliation:
+            aff = str(affiliation).strip().lower().replace("-", "_")
+            # Explicit semantics - do not infer independent from NULLs alone
+            has_aff_subq = "EXISTS (SELECT 1 FROM dj_affiliations da WHERE da.dj_id = djs.dj_id)"
+            has_confirmed_aff = "((" + has_aff_subq + ") OR (station_key IS NOT NULL AND station_key <> '') OR (station_name IS NOT NULL AND station_name <> ''))"
+            v = "COALESCE(verification::jsonb, '{}'::jsonb)"
+            # Affirmative independence evidence, TWO-VALUED: COALESCE(..., FALSE)
+            # maps a missing/NULL JSON key to "no evidence", so NOT(...) is never
+            # NULL. Without it, NOT(NULL) AND TRUE drops the row from ``unknown``.
+            indep_evidence = (
+                "COALESCE(("
+                f"{v}->>'independence_status') = 'independent' OR ("
+                f"{v}->>'independent') = 'true' OR ("
+                f"{v}->>'affiliation') = 'independent', FALSE)")
+            if aff in ("radio_affiliated", "radioaffiliated", "affiliated", "radio", "station", "station_affiliated"):
+                clauses.append(has_confirmed_aff)
+                clauses.append("NOT EXISTS (SELECT 1 FROM dj_affiliations da2 WHERE da2.dj_id = djs.dj_id GROUP BY da2.dj_id HAVING COUNT(*) >= 2)")
+            elif aff in ("multiple", "multi", "multiple_stations"):
+                clauses.append("EXISTS (SELECT 1 FROM dj_affiliations da2 WHERE da2.dj_id = djs.dj_id GROUP BY da2.dj_id HAVING COUNT(*) >= 2)")
+            elif aff in ("independent", "indep", "solo", "unaffiliated"):
+                clauses.append(indep_evidence + " AND NOT " + has_confirmed_aff)
+            elif aff in ("unknown", "affiliation_unknown", "unconfirmed"):
+                clauses.append("(NOT " + indep_evidence + ") AND NOT " + has_confirmed_aff)
+            elif aff in ("needs_review", "needs review"):
+                clauses.append("COALESCE(verification::jsonb->>'review_status','') ILIKE %s")
+                params.append("%needs_review%")
+            else:
+                raise ValueError(f"Invalid affiliation filter: {affiliation}")
+        if verification_status:
+            vs = str(verification_status).strip().lower()
+            # support aliases: verified/needs_verification/not_qualified
+            if vs in ("verified", "verified_status"):
+                clauses.append("(COALESCE(verification::jsonb->'classification'->>'verdict','') = 'qualified')")
+            elif vs in ("needs_verification", "needs verification", "unverified"):
+                clauses.append("(COALESCE(verification::jsonb->'classification'->>'verdict','') <> 'qualified' OR verification::jsonb->'classification' IS NULL)")
+            elif vs in ("not_qualified", "rejected"):
+                clauses.append("(COALESCE(verification::jsonb->'classification'->>'verdict','') = 'rejected')")
+            else:
+                # try both paths
+                clauses.append("(COALESCE(verification::jsonb->'classification'->>'verdict','') ILIKE %s OR COALESCE(verification::jsonb->>'status','') ILIKE %s)")
+                params.extend([f"%{verification_status}%", f"%{verification_status}%"])
+        if review_status:
+            rs = str(review_status).strip().lower()
+            if rs in ("needs_review", "needs review", "review_required"):
+                clauses.append("(COALESCE(verification::jsonb->>'review_status','') ILIKE %s OR COALESCE(verification::jsonb->'classification'->>'review_status','') ILIKE %s)")
+                params.extend(["%needs_review%", "%needs_review%"])
+            elif rs in ("reviewed", "done", "complete"):
+                clauses.append("(COALESCE(verification::jsonb->>'review_status','') ILIKE %s OR COALESCE(verification::jsonb->'classification'->>'review_status','') ILIKE %s)")
+                params.extend(["%reviewed%", "%reviewed%"])
+            else:
+                clauses.append("(COALESCE(verification::jsonb->>'review_status','') ILIKE %s OR COALESCE(verification::jsonb->'classification'->>'review_status','') ILIKE %s OR COALESCE(verification::jsonb->>'status','') ILIKE %s)")
+                params.extend([f"%{review_status}%", f"%{review_status}%", f"%{review_status}%"])
+        if source:
+            clauses.append("COALESCE(verification::jsonb->>'discovered_from','') ILIKE %s")
+            params.append(f"%{source}%")
         has_contact_sql = (
             "EXISTS (SELECT 1 FROM dj_channels c WHERE c.dj_id = djs.dj_id)")
         if has_contact is True:
@@ -1308,6 +1807,146 @@ class PostgresStorage:
             row = cur.fetchone()
         return _dj_from_row(row) if row else None
 
+    def get_industry_target_channels(self, target_id: str) -> list[dict]:
+        with self._guard() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT channel, value, source_url, verified_at "
+                "FROM industry_target_channels WHERE target_id=%s "
+                "ORDER BY channel, value", (target_id,))
+            return [{
+                "channel": row["channel"],
+                "value": row["value"],
+                "source_url": row["source_url"],
+                "verified_at": row["verified_at"],
+            } for row in cur.fetchall()]
+
+    def list_industry_targets(
+        self, *, category: str | None = None, country: str | None = None,
+        limit: int = 100, offset: int = 0, visibility=None,
+        q: str | None = None, genre: str | None = None,
+        platform: str | None = None, state_or_region: str | None = None,
+        has_contact: bool | None = None,
+    ) -> tuple[list[dict], int]:
+        clauses: list[str] = []
+        params: list[object] = []
+
+        # Entitlement scope (auth.entitlements): part of the BASE clauses, so
+        # totals and every excluded-count are scoped to what the caller may see.
+        _vis = scope_sql(visibility, "%s", "industry_targets")
+        if _vis is not None:
+            clauses.append(_vis[0])
+            params.extend(_vis[1])
+        if category:
+            clauses.append("category = %s")
+            params.append(category.strip().lower())
+        if country:
+            clauses.append("UPPER(COALESCE(country, '')) = %s")
+            params.append(country.strip().upper())
+        from database.target_filters import industry_target_clauses
+        extra, extra_params = industry_target_clauses(
+            "%s", q=q, genre=genre, platform=platform,
+            state_or_region=state_or_region, has_contact=has_contact)
+        clauses += extra
+        params += extra_params
+        where_sql = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self._guard() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"SELECT COUNT(*) AS n FROM industry_targets{where_sql}",
+                params)
+            total = int(cur.fetchone()["n"])
+            cur.execute(
+                f"SELECT * FROM industry_targets{where_sql} "
+                "ORDER BY first_stored_at DESC, target_id ASC "
+                "LIMIT %s OFFSET %s", [*params, int(limit), int(offset)])
+            items = [_industry_target_from_row(row) for row in cur.fetchall()]
+        return items, total
+
+    def get_industry_target(self, target_id: str) -> dict | None:
+        """One industry target by id (no visibility check: callers gate it)."""
+        with self._guard() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT * FROM industry_targets WHERE target_id=%s",
+                        (target_id,))
+            row = cur.fetchone()
+        return _industry_target_from_row(row) if row is not None else None
+
+    def save_industry_target(
+        self, record: dict, channels: list[dict] | None = None
+    ) -> None:
+        """Upsert one industry target and replace its source-backed channels."""
+        now = utc_now_iso()
+        channels = channels or []
+        target_id = record["target_id"]
+        with self._lock:
+            self._ensure_connection()
+            with self._write_block():
+                cur = self._conn.cursor()
+                cur.execute(
+                    "SELECT first_stored_at FROM industry_targets "
+                    "WHERE target_id=%s", (target_id,))
+                existing = cur.fetchone()
+                first_stored = existing["first_stored_at"] if existing else now
+                cur.execute(
+                    """
+                    INSERT INTO industry_targets(
+                        target_id, category, name, role, organization, platform,
+                        country, state_or_region, city, genres, formats,
+                        source_urls, verification, discovered_at,
+                        last_observed_at, first_stored_at, last_stored_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s,
+                            %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb,
+                            %s, %s, %s, %s)
+                    ON CONFLICT(target_id) DO UPDATE SET
+                        category=EXCLUDED.category, name=EXCLUDED.name,
+                        role=EXCLUDED.role, organization=EXCLUDED.organization,
+                        platform=EXCLUDED.platform, country=EXCLUDED.country,
+                        state_or_region=EXCLUDED.state_or_region,
+                        city=EXCLUDED.city, genres=EXCLUDED.genres,
+                        formats=EXCLUDED.formats, source_urls=EXCLUDED.source_urls,
+                        verification=EXCLUDED.verification,
+                        discovered_at=EXCLUDED.discovered_at,
+                        last_observed_at=EXCLUDED.last_observed_at,
+                        first_stored_at=EXCLUDED.first_stored_at,
+                        last_stored_at=EXCLUDED.last_stored_at
+                    """,
+                    (target_id, record["category"], record["name"],
+                     record.get("role"), record.get("organization"),
+                     record.get("platform"),
+                     (record.get("country") or "US").strip().upper(),
+                     record.get("state_or_region"), record.get("city"),
+                     _dumps(record.get("genres") or []),
+                     _dumps(record.get("formats") or []),
+                     _dumps(record.get("source_urls") or []),
+                     _dumps(record.get("verification") or {}),
+                     record.get("discovered_at") or now,
+                     record.get("last_observed_at") or now,
+                     first_stored, str(record.get("last_stored_at") or now)))
+                cur.execute(
+                    "DELETE FROM industry_target_channels WHERE target_id=%s",
+                    (target_id,))
+                for channel in channels:
+                    value = (channel.get("value") or "").strip()
+                    source_url = (channel.get("source_url") or "").strip()
+                    if not value or not source_url:
+                        continue
+                    cur.execute(
+                        "INSERT INTO industry_target_channels(" 
+                        "target_id, channel, value, source_url, verified_at) "
+                        "VALUES (%s, %s, %s, %s, %s)",
+                        (target_id, channel.get("channel"), value, source_url,
+                         channel.get("verified_at")))
+
+    def delete_industry_target(self, target_id: str) -> str | None:
+        with self._lock:
+            self._ensure_connection()
+            with self._write_block():
+                cur = self._conn.cursor()
+                cur.execute(
+                    "DELETE FROM industry_targets WHERE target_id=%s", (target_id,))
+        return target_id if cur.rowcount else None
+
     def get_dj_channels(self, dj_id: str) -> list[dict]:
         with self._guard() as conn:
             cur = conn.cursor()
@@ -1336,67 +1975,69 @@ class PostgresStorage:
         channels = channels or []
         with self._lock:
             self._ensure_connection()
-            cur = self._conn.cursor()
-            cur.execute(
-                "SELECT first_stored_at FROM djs WHERE dj_id=%s",
-                (record["dj_id"],))
-            existing = cur.fetchone()
-            first_stored = existing["first_stored_at"] if existing else now
-            cur.execute(
-                """
-                INSERT INTO djs(
-                    dj_id, name, stage_name, role, program, station_key,
-                    station_name, platform, country, state_or_region, city,
-                    genres, formats, source_urls, verification,
-                    discovered_at, last_observed_at,
-                    first_stored_at, last_stored_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                        %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb,
-                        %s, %s, %s, %s)
-                ON CONFLICT(dj_id) DO UPDATE SET
-                    name=EXCLUDED.name, stage_name=EXCLUDED.stage_name,
-                    role=EXCLUDED.role, program=EXCLUDED.program,
-                    station_key=EXCLUDED.station_key,
-                    station_name=EXCLUDED.station_name,
-                    platform=EXCLUDED.platform, country=EXCLUDED.country,
-                    state_or_region=EXCLUDED.state_or_region,
-                    city=EXCLUDED.city, genres=EXCLUDED.genres,
-                    formats=EXCLUDED.formats,
-                    source_urls=EXCLUDED.source_urls,
-                    verification=EXCLUDED.verification,
-                    discovered_at=EXCLUDED.discovered_at,
-                    last_observed_at=EXCLUDED.last_observed_at,
-                    first_stored_at=EXCLUDED.first_stored_at,
-                    last_stored_at=EXCLUDED.last_stored_at
-                """,
-                (record["dj_id"], record.get("name"),
-                 record.get("stage_name"), record.get("role"),
-                 record.get("program"), record.get("station_key"),
-                 record.get("station_name"), record.get("platform"),
-                 record.get("country"), record.get("state_or_region"),
-                 record.get("city"), _dumps(record.get("genres") or []),
-                 _dumps(record.get("formats") or []),
-                 _dumps(record.get("source_urls") or []),
-                 _dumps(record.get("verification")),
-                 record.get("discovered_at") or now,
-                 record.get("last_observed_at") or now,
-                 first_stored, str(record.get("last_stored_at") or now)))
-            cur.execute(
-                "DELETE FROM dj_channels WHERE dj_id=%s",
-                (record["dj_id"],))
-            for ch in channels:
+            with self._write_block():
+                cur = self._conn.cursor()
                 cur.execute(
-                    "INSERT INTO dj_channels(dj_id, channel, value, "
-                    "source_url, verified_at) VALUES (%s, %s, %s, %s, %s)",
-                    (record["dj_id"], ch.get("channel"),
-                     ch.get("value"), ch.get("source_url"),
-                     ch.get("verified_at")))
+                    "SELECT first_stored_at FROM djs WHERE dj_id=%s",
+                    (record["dj_id"],))
+                existing = cur.fetchone()
+                first_stored = existing["first_stored_at"] if existing else now
+                cur.execute(
+                    """
+                    INSERT INTO djs(
+                        dj_id, name, stage_name, role, program, station_key,
+                        station_name, platform, country, state_or_region, city,
+                        genres, formats, source_urls, verification,
+                        discovered_at, last_observed_at,
+                        first_stored_at, last_stored_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                            %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb,
+                            %s, %s, %s, %s)
+                    ON CONFLICT(dj_id) DO UPDATE SET
+                        name=EXCLUDED.name, stage_name=EXCLUDED.stage_name,
+                        role=EXCLUDED.role, program=EXCLUDED.program,
+                        station_key=EXCLUDED.station_key,
+                        station_name=EXCLUDED.station_name,
+                        platform=EXCLUDED.platform, country=EXCLUDED.country,
+                        state_or_region=EXCLUDED.state_or_region,
+                        city=EXCLUDED.city, genres=EXCLUDED.genres,
+                        formats=EXCLUDED.formats,
+                        source_urls=EXCLUDED.source_urls,
+                        verification=EXCLUDED.verification,
+                        discovered_at=EXCLUDED.discovered_at,
+                        last_observed_at=EXCLUDED.last_observed_at,
+                        first_stored_at=EXCLUDED.first_stored_at,
+                        last_stored_at=EXCLUDED.last_stored_at
+                    """,
+                    (record["dj_id"], record.get("name"),
+                     record.get("stage_name"), record.get("role"),
+                     record.get("program"), record.get("station_key"),
+                     record.get("station_name"), record.get("platform"),
+                     record.get("country"), record.get("state_or_region"),
+                     record.get("city"), _dumps(record.get("genres") or []),
+                     _dumps(record.get("formats") or []),
+                     _dumps(record.get("source_urls") or []),
+                     _dumps(record.get("verification")),
+                     record.get("discovered_at") or now,
+                     record.get("last_observed_at") or now,
+                     first_stored, str(record.get("last_stored_at") or now)))
+                cur.execute(
+                    "DELETE FROM dj_channels WHERE dj_id=%s",
+                    (record["dj_id"],))
+                for ch in channels:
+                    cur.execute(
+                        "INSERT INTO dj_channels(dj_id, channel, value, "
+                        "source_url, verified_at) VALUES (%s, %s, %s, %s, %s)",
+                        (record["dj_id"], ch.get("channel"),
+                         ch.get("value"), ch.get("source_url"),
+                         ch.get("verified_at")))
 
     def delete_dj(self, dj_id: str) -> str | None:
         with self._lock:
             self._ensure_connection()
-            cur = self._conn.cursor()
-            cur.execute("DELETE FROM djs WHERE dj_id=%s", (dj_id,))
+            with self._write_block():
+                cur = self._conn.cursor()
+                cur.execute("DELETE FROM djs WHERE dj_id=%s", (dj_id,))
         return dj_id if cur.rowcount else None
 
     def update_dj_verification(self, dj_id: str, verification: dict) -> bool:
@@ -1413,6 +2054,187 @@ class PostgresStorage:
                 "UPDATE djs SET verification=%s::jsonb, last_stored_at=%s "
                 "WHERE dj_id=%s",
                 (_dumps(verification), utc_now_iso(), dj_id))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def update_station_qualification(self, identity_key: str,
+                                     qualification: dict | None) -> bool:
+        """Persist (or clear) one station's post-fetch qualification verdict.
+
+        Adds ``qualification`` onto (or removes it from) the stored
+        ``raw_metadata`` JSON, keeping every other stored fact, and touches
+        ``last_stored_at``. Rows are flagged, never deleted. Returns False
+        for an unknown identity_key.
+        """
+        with self._lock:
+            self._ensure_connection()
+            cur = self._conn.cursor()
+            cur.execute(
+                "SELECT raw_metadata FROM organizations "
+                "WHERE identity_key=%s",
+                (identity_key,))
+            row = cur.fetchone()
+            if row is None:
+                return False
+            meta = _j(row["raw_metadata"], {})
+            if qualification is None:
+                meta.pop("qualification", None)
+            else:
+                meta["qualification"] = qualification
+            cur.execute(
+                "UPDATE organizations SET raw_metadata=%s::jsonb, "
+                "last_stored_at=%s WHERE identity_key=%s",
+                (_dumps(meta), utc_now_iso(), identity_key))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def set_station_exclusion(self, identity_key: str,
+                              exclusion: dict | None) -> bool:
+        """Persist (or clear) one station's operator-audited exclusion.
+
+        Writes ``raw_metadata.exclusion`` (keeping every other stored fact,
+        including ``raw_metadata.qualification``) and touches
+        ``last_stored_at``; ``None`` removes the key (reversal). Rows are
+        flagged, never deleted, and no contact/submission/fetch/outreach row
+        is touched. Returns False for an unknown identity_key.
+
+        The marker is stored on its own rather than as a qualification
+        verdict so requalification can neither overwrite nor undo it.
+        """
+        with self._lock:
+            self._ensure_connection()
+            cur = self._conn.cursor()
+            cur.execute(
+                "SELECT raw_metadata FROM organizations "
+                "WHERE identity_key=%s",
+                (identity_key,))
+            row = cur.fetchone()
+            if row is None:
+                return False
+            meta = _j(row["raw_metadata"], {})
+            if exclusion is None:
+                meta.pop("exclusion", None)
+            else:
+                meta["exclusion"] = exclusion
+            cur.execute(
+                "UPDATE organizations SET raw_metadata=%s::jsonb, "
+                "last_stored_at=%s WHERE identity_key=%s",
+                (_dumps(meta), utc_now_iso(), identity_key))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def set_station_overrides(self, identity_key: str,
+                              overrides: dict | None) -> bool:
+        """Persist (or clear) operator field overrides for one station.
+
+        Column-for-column behavioural mirror of
+        ``PersistenceService.set_station_overrides``: read-modify-write of
+        ``raw_metadata.operator_overrides`` preserving every sibling fact
+        (including ``exclusion`` and ``qualification``), ``None`` releases the
+        lock and restores the snapshotted automated value, unknown identity
+        returns False, ``last_stored_at`` is touched, and no
+        contact/submission/fetch/outreach row is modified.
+
+        Only ``OVERRIDABLE_FIELDS`` are accepted. No schema change and no
+        migration: the map lives in the existing ``raw_metadata`` jsonb column.
+        """
+        now = utc_now_iso()
+        with self._lock:
+            self._ensure_connection()
+            cur = self._conn.cursor()
+            cur.execute(
+                "SELECT * FROM organizations WHERE identity_key=%s",
+                (identity_key,))
+            row = cur.fetchone()
+            if row is None:
+                return False
+            meta = _j(row["raw_metadata"], {})
+            if not isinstance(meta, dict):
+                meta = {}
+            stored = meta.get(_OPERATOR_OVERRIDES_KEY)
+            stored = dict(stored) if isinstance(stored, dict) else {}
+            current = _org_from_row(row)
+
+            def restore(field: str, entry: dict) -> None:
+                """Release one lock, reinstating the snapshotted value."""
+                previous = entry.get("previous")
+                if field in _OVERRIDABLE_SCALARS:
+                    cur.execute(
+                        f"UPDATE organizations SET {field}=%s "
+                        f"WHERE identity_key=%s",
+                        (previous, identity_key))
+                elif field in _OVERRIDABLE_LISTS:
+                    cur.execute(
+                        f"UPDATE organizations SET {field}=%s::jsonb "
+                        f"WHERE identity_key=%s",
+                        (_dumps(previous) if previous is not None else None,
+                         identity_key))
+
+            if overrides is None:
+                for field, entry in list(stored.items()):
+                    if isinstance(entry, dict) and entry.get("cleared_at") is None:
+                        restore(field, entry)
+                        entry["cleared_at"] = now
+                        entry.pop("value", None)
+                        entry.pop("mode", None)
+                meta[_OPERATOR_OVERRIDES_KEY] = stored
+            else:
+                for field, value in overrides.items():
+                    if field not in OVERRIDABLE_FIELDS:
+                        continue
+                    if value is None:
+                        entry = stored.get(field)
+                        if isinstance(entry, dict) \
+                                and entry.get("cleared_at") is None:
+                            restore(field, entry)
+                            entry["cleared_at"] = now
+                            entry.pop("value", None)
+                            entry.pop("mode", None)
+                        continue
+                    if isinstance(value, dict) and "value" in value:
+                        new_value = value["value"]
+                        mode = value.get("mode")
+                        actor = value.get("actor")
+                    else:
+                        new_value = value
+                        mode = None
+                        actor = None
+                    prior = stored.get(field)
+                    if isinstance(prior, dict) and prior.get("cleared_at") is None:
+                        snapshot = prior.get("previous")
+                        set_at = prior.get("set_at") or now
+                    else:
+                        snapshot = current.get(field)
+                        set_at = now
+                    entry = {"value": new_value, "set_at": set_at,
+                             "cleared_at": None, "previous": snapshot}
+                    if mode:
+                        entry["mode"] = mode
+                    elif field in _OVERRIDABLE_LISTS:
+                        entry["mode"] = "replace"
+                    if actor:
+                        entry["actor"] = actor
+                    stored[field] = entry
+                    # The correction becomes the stored column value NOW, so
+                    # every read path reports it immediately without waiting
+                    # for a merge. Re-ingestion cannot undo it: the column is
+                    # already the operator value and the lock holds it.
+                    if field in _OVERRIDABLE_SCALARS:
+                        cur.execute(
+                            f"UPDATE organizations SET {field}=%s "
+                            f"WHERE identity_key=%s",
+                            (new_value, identity_key))
+                    elif field in _OVERRIDABLE_LISTS:
+                        cur.execute(
+                            f"UPDATE organizations SET {field}=%s::jsonb "
+                            f"WHERE identity_key=%s",
+                            (_dumps(new_value), identity_key))
+                meta[_OPERATOR_OVERRIDES_KEY] = stored
+
+            cur.execute(
+                "UPDATE organizations SET raw_metadata=%s::jsonb, "
+                "last_stored_at=%s WHERE identity_key=%s",
+                (_dumps(meta), now, identity_key))
             self._conn.commit()
             return cur.rowcount > 0
 

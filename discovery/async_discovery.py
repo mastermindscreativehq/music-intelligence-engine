@@ -54,7 +54,7 @@ class DiscoveryJobScheduler:
     def __init__(self, storage: Any, *, fetcher: Any = None) -> None:
         self._storage = storage
         self._fetcher = fetcher
-        self._queue: "queue.SimpleQueue[tuple[str, str, dict, str]]" = (
+        self._queue: "queue.SimpleQueue[tuple[str, str, dict, str, int]]" = (
             queue.SimpleQueue())
         self._thread: threading.Thread | None = None
         self._guard = threading.Lock()
@@ -75,28 +75,33 @@ class DiscoveryJobScheduler:
         Runs synchronously but acts only as a tiny ledger write + queue push:
         no discovery happens inside the submission request.
         """
-        self._storage.record_discovery_job({
-            "run_id": run_id,
-            "organization_type": org_type,
-            "config": dict(config),
-            "provider": None,
-            "status": QUEUED,
-            "queries_run": 0,
-            "candidates_found": 0,
-            "records_ingested": 0,
-            "duplicates": 0,
-            "failures": 0,
-            "error": None,
-            "started_at": started_at,
-            "completed_at": None,
-        })
+        from discovery import spend
+        # Reserve the run's search budget and persist the queued row under one
+        # lock. SpendCapExceeded propagates before anything is queued.
+        with spend.LEDGER_LOCK:
+            budget = spend.reserve_budget(self._storage)
+            self._storage.record_discovery_job({
+                "run_id": run_id,
+                "organization_type": org_type,
+                "config": dict(config),
+                "provider": None,
+                "status": QUEUED,
+                "queries_run": budget,
+                "candidates_found": 0,
+                "records_ingested": 0,
+                "duplicates": 0,
+                "failures": 0,
+                "error": None,
+                "started_at": started_at,
+                "completed_at": None,
+            })
         self._start()
-        self._queue.put((run_id, org_type, dict(config), started_at))
+        self._queue.put((run_id, org_type, dict(config), started_at, budget))
 
     def _run(self) -> None:  # daemon worker; never raises out of the loop
         from discovery.jobs import execute_discovery_job
         while True:
-            run_id, org_type, config, started_at = self._queue.get()
+            run_id, org_type, config, started_at, budget = self._queue.get()
             try:
                 repository = self._storage.clone()
             except Exception:
@@ -109,7 +114,7 @@ class DiscoveryJobScheduler:
                 execute_discovery_job(
                     repository, run_id, org_type, config,
                     fetcher=self._fetcher, started_at=started_at,
-                    record_running=True)
+                    record_running=True, reserved_requests=budget)
             except Exception:
                 # execute_discovery_job persists the terminal failed /
                 # not_configured row before re-raising; the worker must keep

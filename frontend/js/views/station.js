@@ -22,6 +22,7 @@ import {
   fmtPct,
 } from "../dom.js";
 import { outreachHref } from "../router.js";
+import { requiresAuthForRecord } from "./gate.js";
 import { stationLocation } from "./stationLocation.js";
 import {
   contactStatusChip,
@@ -304,6 +305,18 @@ function submissionInformationCard(detail, intel, usefulPages, contactsPayload) 
         el("span", { class: "dim action-sub" }, detail.domain ?? website))));
   }
 
+  const sub = intel && intel.submission ? intel.submission : {};
+  const subDetails = [
+    ['submission email', sub.submission_email || null],
+    ['programming contact role', sub.programming_contact_role || null],
+    ['instructions', sub.instructions ? (sub.instructions.value || sub.instructions) : null],
+    ['restrictions', Array.isArray(sub.restrictions) ? sub.restrictions.join(', ') : (sub.restrictions || null)],
+    ['methods', Array.isArray(sub.methods) ? sub.methods.join(', ') : null],
+    ['confidence', sub.confidence_score != null ? Math.round(sub.confidence_score*100)+'%' : null],
+  ].filter(([,v]) => v);
+  const detailsBox = subDetails.length ? el('div', { class: 'card' },
+    el('h3', {}, 'Submission details'),
+    el('dl', { class: 'kv' }, subDetails.map(([k,v])=>[el('dt',{},k), el('dd',{},v)]).flat())) : null;
   return el("section", { class: "card action-bar", id: "station-actions" },
     el("p", { class: "dim section-label" }, "Submission information"),
     el("h2", {}, "How to send your music"),
@@ -315,7 +328,7 @@ function submissionInformationCard(detail, intel, usefulPages, contactsPayload) 
       " ",
       contactStatusChip(emailContact, contactPage)),
     el("div", { class: "action-grid" }, tiles),
-    usefulPagesCard(usefulPages, route));
+    usefulPagesCard(usefulPages, route), detailsBox);
 }
 
 function usefulPagesCard(usefulPages, canonicalRoute) {
@@ -650,17 +663,22 @@ function stationRouteRecipient(contactsPayload, identityKey, intel,
 function releaseSelector() {
   const select = el("select", { name: "release", id: "station-release" });
   select.append(el("option", { value: "" }, "no music attached"));
+  if (!api.isLoggedIn()) {
+    select.append(el("option", { value: "", disabled: true },
+      "(Sign in to attach a release from My music)"));
+    return select;
+  }
   api.tracks({ status: "ready", limit: 200 })
     .then((data) => {
       const list = data.tracks || [];
       if (list.length === 0) {
         select.append(el("option", { value: "", disabled: true },
-          "(My music is empty — upload an MP3 first)"));
+          "(My music is empty — add a release first)"));
         return;
       }
       for (const track of list) {
         const option = el("option", { value: track.track_id },
-          track.original_filename || track.track_id);
+          track.title || track.original_filename || track.track_id);
         select.append(option);
       }
     })
@@ -925,7 +943,13 @@ function accessibilityCard(identityKey, container) {
     }
   });
 
-  card.append(rowsBox, el("div", { class: "actions-row" }, runButton));
+  // Running checks writes records and fetches the station's URLs, so it needs
+  // a signed-in operator (server-enforced). Anonymous visitors get a note
+  // instead of a button that can only return 401.
+  card.append(rowsBox, el("div", { class: "actions-row" },
+    api.isLoggedIn()
+      ? runButton
+      : el("p", { class: "dim" }, "Sign in to run link checks.")));
   return card;
 }
 
@@ -1000,6 +1024,7 @@ function intelligenceDetails(detail, intel, verification, submissionData,
 export function renderStationView(root, identityKey, basket) {
   for (const off of unsubscribeFns.splice(0)) off();
 
+  if (requiresAuthForRecord(root, "Station")) return;
   root.append(el("p", { class: "dim" }, "Loading…"));
 
   Promise.all([
@@ -1027,11 +1052,23 @@ export function renderStationView(root, identityKey, basket) {
       outreachSection(detail, contactsPayload, intel, intel.useful_pages,
         identityKey, basket),
       intelligenceDetails(detail, intel, verification, submissionData,
-        identityKey));
+        identityKey),
+      operatorPanel(detail, identityKey));
   }).catch((error) => {
     root.replaceChildren(errorBanner(error));
   });
 }
+
+
+function operatorPanel(detail, identityKey) {
+  const overrides = Array.isArray(detail.overridden_fields) && detail.overridden_fields.length ? detail.overridden_fields : [];
+  return el("details", { class: "card" },
+    el("summary", {}, "Operator overrides (authenticated)"),
+    el("div", { class: "detail-body" },
+      el("p", { class: "dim" }, "OVERRIDABLE_FIELDS: " + overrides.join(", "))
+    ));
+}
+
 
 export function teardownStationView() {
   for (const off of unsubscribeFns.splice(0)) off();

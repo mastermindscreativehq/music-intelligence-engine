@@ -60,6 +60,93 @@ function deadlineError(path) {
   );
 }
 
+function authToken() {
+  try {
+    return localStorage.getItem("mie_auth_token") || "";
+  } catch (error) {
+    return "";
+  }
+}
+
+function setAuthToken(token) {
+  try {
+    if (token) {
+      localStorage.setItem("mie_auth_token", token);
+    } else {
+      localStorage.removeItem("mie_auth_token");
+    }
+  } catch (error) {
+    /* ignore */
+  }
+}
+
+// Read the Google OAuth redirect. The callback lands the browser on
+// "/?oauth=connected&oauth_code=<code>" (success) or "/?oauth=error&reason=<code>".
+// The session token is NEVER in the URL: the code is single-use and short-lived
+// and is exchanged with redeemAuthHandoff(). This strips the OAuth parameters
+// from the address bar (history.replaceState) and returns the code so boot code
+// can finish the sign-in.
+export function adoptAuthFromUrl() {
+  let url;
+  try {
+    url = new URL(window.location.href);
+  } catch (error) {
+    return { handoffCode: null, oauth: null, reason: null };
+  }
+  const handoffCode = url.searchParams.get("oauth_code") || "";
+  const oauth = url.searchParams.get("oauth");
+  const reason = url.searchParams.get("reason");
+  if (handoffCode || oauth) {
+    url.searchParams.delete("oauth_code");
+    url.searchParams.delete("oauth");
+    url.searchParams.delete("reason");
+    const cleaned = url.pathname + (url.search || "") + url.hash;
+    try {
+      window.history.replaceState(null, "", cleaned);
+    } catch (error) {
+      /* ignore */
+    }
+  }
+  return { handoffCode: handoffCode || null, oauth, reason };
+}
+
+// Exchange the single-use handoff code for the session token. This is a POST,
+// so the token travels in a response body and never in a URL. Resolves true
+// when a session was stored, false when the code is expired or already used.
+export async function redeemAuthHandoff(code) {
+  if (!code) return false;
+  try {
+    const res = await send(API_BASE_URL + "/api/v1/auth/handoff",
+      { method: "POST", body: JSON.stringify({ code }),
+        headers: { "Content-Type": "application/json" } });
+    const token = res && res.session && res.session.session_token;
+    if (!token) return false;
+    setAuthToken(token);
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+
+function mergeHeaders(base, extra) {
+  // The bearer is attached for EVERY request, not only when an `extra` map is
+  // supplied. The earlier `if (!extra) return base;` early-return skipped this
+  // block for plain GET reads (e.g. /api/v1/auth/me), so an adopted session
+  // token was stored but never sent and every authenticated read 401'd.
+  const h = new Headers(base || {});
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      if (v === null || v === undefined) continue;
+      h.set(k, v);
+    }
+  }
+  const token = authToken();
+  if (token) {
+    h.set("Authorization", "Bearer " + token);
+  }
+  return h;
+}
+
 function searchParams(params) {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(params || {})) {
@@ -76,7 +163,7 @@ async function requestOnce(path, params) {
     let response;
     try {
       response = await fetch(path + searchParams(params), {
-        headers: { Accept: "application/json" },
+        headers: mergeHeaders({ Accept: "application/json" }),
         credentials: "same-origin",
         signal: controller.signal,
       });
@@ -159,12 +246,16 @@ export const api = {
   // never constructed here; they come from each stored projection's
   // links.self value supplied by the backend.
   tracks: (params) => request(API_BASE_URL + "/api/v1/tracks", params),
-  // links.self is a relative path from the backend; resolve it against the
-  // configured base so a separate-origin deployment still reaches Railway.
+  // links.self is a backend-relative path supplied by the API projection.
+  // Resolve it against the configured API base so a separate-origin
+  // deployment (frontend on Vercel, backend on Railway) reaches the API
+  // instead of the static frontend origin. Only a fully-qualified URL is
+  // used verbatim.
   trackDetail: (selfPath) =>
-    request(/^https?:\/\//.test(selfPath) || selfPath.startsWith("/")
+    request(/^https?:\/\//.test(selfPath)
       ? selfPath
-      : API_BASE_URL + "/" + selfPath),
+      : API_BASE_URL
+        + (selfPath.startsWith("/") ? selfPath : "/" + selfPath)),
   deleteTrack: (trackId) =>
     send(API_BASE_URL + `/api/v1/tracks/${encodeURIComponent(trackId)}`,
       { method: "DELETE" }),
@@ -184,6 +275,46 @@ export const api = {
         headers: { "Content-Type": "audio/mpeg" },
       },
       { filename }),
+  // Phase 14: create a release from metadata alone (no binary upload) — the
+  // primary My Music workflow. The backend validates every field and derives
+  // the opaque track id; nothing is invented here.
+  createRelease: (payload) =>
+    send(API_BASE_URL + "/api/v1/tracks/releases",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+        headers: { "Content-Type": "application/json" },
+      }),
+  // Phase 14: edit a release's operator-owned metadata (title, artist_name,
+  // genre) alongside its listening URL / song story. Any subset is accepted;
+  // the backend validates before writing.
+  updateTrackRelease: (trackId, payload) =>
+    send(API_BASE_URL + `/api/v1/tracks/${encodeURIComponent(trackId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+        headers: { "Content-Type": "application/json" },
+      }),
+  // Edit the release's official listening URL. An empty string clears it;
+  // the backend validates and refuses anything that is not an absolute
+  // http(s) URL, so a bad link surfaces as a typed error, never a silent fix.
+  updateTrackListenUrl: (trackId, listenUrl) =>
+    send(API_BASE_URL + `/api/v1/tracks/${encodeURIComponent(trackId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ listen_url: listenUrl }),
+        headers: { "Content-Type": "application/json" },
+      }),
+  // Phase 13: edit the release's song story / creative brief — the
+  // operator's own account of the song, used as source material for
+  // outreach. An empty string clears it; it is never inferred.
+  updateTrackSongStory: (trackId, songStory) =>
+    send(API_BASE_URL + `/api/v1/tracks/${encodeURIComponent(trackId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ song_story: songStory }),
+        headers: { "Content-Type": "application/json" },
+      }),
   // Phase 9: outreach records/history. These POST JSON objects; send()
   // shares the envelope/typed-error conventions.
   createOutreach: (payload) =>
@@ -201,11 +332,70 @@ export const api = {
   deleteOutreach: (id) =>
     send(API_BASE_URL + `/api/v1/outreach/${encodeURIComponent(id)}`,
       { method: "DELETE" }),
+  sendOutreach: (id) =>
+    send(API_BASE_URL + `/api/v1/outreach/${encodeURIComponent(id)}/send`,
+      { method: "POST" }),
+  // Phase 13: song-story-aware outreach DRAFT. Requires a signed-in operator
+  // (email session). Draft ONLY — never creates a record and never sends.
+  composeEmail: (payload) =>
+    send(API_BASE_URL + "/api/v1/outreach/draft-email",
+      { method: "POST", body: JSON.stringify(payload),
+        headers: { "Content-Type": "application/json" } }),
+  // Auth (sign-in is Google OAuth only; see adoptAuthFromUrl/redeemAuthHandoff)
+  me: () => request(API_BASE_URL + "/api/v1/auth/me"),
+  // Operator-editable display name. The email is the sign-in identity and is
+  // never changed here; an empty string clears the name.
+  updateProfile: (name) =>
+    send(API_BASE_URL + "/api/v1/auth/profile",
+      { method: "PATCH", body: JSON.stringify({ name }),
+        headers: { "Content-Type": "application/json" } }),
+  // Truthful plan report: the caller's real plan, limits and pool usage,
+  // the plan catalog, and whether online billing exists.
+  plan: () => request(API_BASE_URL + "/api/v1/plan"),
+  // Email delivery providers this backend can actually send through, each
+  // with its true capability flags and its connect/disconnect paths. The
+  // Connected-services section renders from this list, so a provider the
+  // server does not offer is simply never shown.
+  emailProviders: () => request(API_BASE_URL + "/api/v1/email-providers"),
+  // Connect/disconnect a provider by the path the server reported on
+  // GET /email-providers. Keeping the hop path-driven means a new provider
+  // needs no frontend change: the button only exists when the server
+  // offered a connect path for it.
+  providerConnect: (path) => request(API_BASE_URL + path),
+  providerDisconnect: (path) =>
+    send(API_BASE_URL + path, { method: "POST" }),
+  logout: async () => {
+    // Revoke server-side FIRST (send() attaches the current bearer), then
+    // drop the local token — clearing first would strand the session.
+    try {
+      return await send(API_BASE_URL + "/api/v1/auth/logout",
+        { method: "POST" });
+    } finally {
+      setAuthToken(null);
+    }
+  },
+  // Sign-in only (openid / email / profile). Never requests Gmail scopes.
+  googleStart: () => request(API_BASE_URL + "/api/v1/auth/google/start"),
+  // Separate, authenticated Gmail-connect flow: requests the Gmail send
+  // scope only, and only for an already signed-in operator.
+  googleConnect: () =>
+    request(API_BASE_URL + "/api/v1/auth/google/connect"),
+  disconnectGmail: () =>
+    send(API_BASE_URL + "/api/v1/auth/google/disconnect",
+      { method: "POST" }),
+  isLoggedIn: () => Boolean(authToken()),
   // Phase 3: opportunity intelligence for a selected release.
   opportunities: (params) =>
     request(API_BASE_URL + "/api/v1/opportunities", params),
   // Phase 4: DJ intelligence.
   djs: (params) => request(API_BASE_URL + "/api/v1/djs", params),
+  industryTargets: (params) =>
+    request(API_BASE_URL + "/api/v1/industry-targets", params),
+  industryTarget: (id) =>
+    request(API_BASE_URL + `/api/v1/industry-targets/${encodeURIComponent(id)}`),
+  deleteIndustryTarget: (id) =>
+    send(API_BASE_URL + `/api/v1/industry-targets/${encodeURIComponent(id)}`,
+      { method: "DELETE" }),
   dj: (id) =>
     request(API_BASE_URL + `/api/v1/djs/${encodeURIComponent(id)}`),
   createDj: (payload) =>
@@ -216,16 +406,40 @@ export const api = {
     send(API_BASE_URL + "/api/v1/djs/discover",
       { method: "POST", body: JSON.stringify(payload),
         headers: { "Content-Type": "application/json" } }),
-  // Phase 4c: independent public-web DJ discovery. No secrets ever sent;
-  // the backend answers honestly when the provider is unconfigured.
-  discoverDjs: (payload) =>
-    send(API_BASE_URL + "/api/v1/djs/discover",
-      { method: "POST", body: JSON.stringify(payload),
-        headers: { "Content-Type": "application/json" } }),
   deleteDj: (id) =>
     send(API_BASE_URL + `/api/v1/djs/${encodeURIComponent(id)}`,
       { method: "DELETE" }),
+  // Custom discovery requests (Pro/Label, monthly quota; backend-enforced).
+  createDiscoveryRequest: (payload) => sendJson("POST", "/api/v1/discovery-requests", payload),
+  discoveryRequests: (params) => request(API_BASE_URL + "/api/v1/discovery-requests", params),
+  updateDiscoveryRequest: (id, payload) =>
+    sendJson("PATCH", `/api/v1/discovery-requests/${encodeURIComponent(id)}`, payload),
+  fulfilDiscoveryRequest: (id, payload) =>
+    sendJson("POST", `/api/v1/discovery-requests/${encodeURIComponent(id)}/fulfil`, payload),
+  // Admin Chamber. Every route is admin-only on the server (401/403 otherwise).
+  adminUsers: (params) => request(API_BASE_URL + "/api/v1/admin/users", params),
+  updateAdminUser: (id, payload) =>
+    sendJson("PATCH", `/api/v1/admin/users/${encodeURIComponent(id)}`, payload),
+  adminVault: (params) => request(API_BASE_URL + "/api/v1/admin/vault", params),
+  releaseVault: (payload) => sendJson("POST", "/api/v1/admin/vault/release", payload),
+  adminAudit: (params) => request(API_BASE_URL + "/api/v1/admin/audit", params),
+  // Admin-session discovery launcher: same job runner and SerpAPI budget as
+  // the automation endpoint, attributed to the signed-in admin.
+  launchDiscovery: (payload) => sendJson("POST", "/api/v1/admin/discovery/jobs", payload),
+  discoveryJobs: (params) => request(API_BASE_URL + "/api/v1/admin/discovery/jobs", params),
+  discoveryJob: (runId) =>
+    request(API_BASE_URL + `/api/v1/admin/discovery/jobs/${encodeURIComponent(runId)}`),
+  setAuthToken,
+  adoptAuthFromUrl,
+  redeemAuthHandoff,
 };
+
+function sendJson(method, path, payload) {
+  return send(API_BASE_URL + path, {
+    method, body: JSON.stringify(payload || {}),
+    headers: { "Content-Type": "application/json" },
+  });
+}
 
 /* Phase 8 addition: POST-capable companion to request(), sharing the same
  * envelope conventions and typed errors. request() above is intentionally
@@ -237,6 +451,8 @@ export async function send(path, init, params) {
     try {
       const headers = { Accept: "application/json" };
       if (init && init.headers) Object.assign(headers, init.headers);
+      const token = authToken();
+      if (token) headers.Authorization = "Bearer " + token;
       response = await fetch(path + searchParams(params), {
         credentials: "same-origin",
         ...init,

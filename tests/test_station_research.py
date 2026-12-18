@@ -334,6 +334,79 @@ class StationJobTests(unittest.TestCase):
         self.assertFalse(any("spotify" in u for u in self.web.calls))
         self.assertFalse(any("tickets.example" in u for u in self.web.calls))
 
+    def test_one_failed_serpapi_query_completes_with_failures(self):
+        serpapi_calls = {"n": 0}
+        original = self.web.fetch
+
+        def _flaky(url, **kwargs):
+            if "serpapi.com/search" in url or "/search?" in url:
+                serpapi_calls["n"] += 1
+                if serpapi_calls["n"] == 1:
+                    return FetchResult(url=url, error_kind="http_status",
+                                       error_message="HTTP 429")
+            return original(url, **kwargs)
+
+        web = _Web(pages=_station_pages())
+        web.fetch = _flaky
+        report = run_discovery_job(
+            self.repo,
+            {"organization_type": "radio", "query": "community radio",
+             "limit": 25},
+            fetcher=web)
+        self.assertEqual(report["status"], "completed_with_failures")
+        self.assertGreaterEqual(report["failures"], 1)
+        self.assertGreaterEqual(report["records_ingested"], 1)
+        self.assertGreaterEqual(serpapi_calls["n"], 2)
+        self.assertFalse(any("tickets.example" in u for u in self.web.calls))
+
+    def test_429_then_success_retries_without_provider_failure(self):
+        serpapi_calls = {"n": 0}
+        original = self.web.fetch
+
+        def _retry_once(url, **kwargs):
+            if "serpapi.com/search" in url or "/search?" in url:
+                serpapi_calls["n"] += 1
+                if serpapi_calls["n"] == 1:
+                    return FetchResult(url=url, status=429,
+                                       error_kind="http_status",
+                                       error_message="HTTP 429")
+            return original(url, **kwargs)
+
+        web = _Web(pages=_station_pages())
+        web.fetch = _retry_once
+        with mock.patch("discovery.djs.serpapi_provider.time.sleep"):
+            report = run_radio_discovery_job(
+                self.repo, _request().to_dict(), fetcher=web)
+        # The run's search budget (8 requests, retries included) is enforced:
+        # the 429 consumed a retry, so at most one query can be starved by the
+        # cap. Any such query is reported as a provider failure.
+        from discovery.spend import SEARCH_REQUESTS_PER_RUN
+        self.assertEqual(serpapi_calls["n"], SEARCH_REQUESTS_PER_RUN)
+        self.assertLessEqual(report["failure_categories"]["provider"], 1)
+        self.assertEqual(report["searches_failed"],
+                         report["failure_categories"]["provider"])
+        self.assertEqual(report["queries_run"], SEARCH_REQUESTS_PER_RUN)
+
+    def test_persistent_429_records_provider_failures(self):
+        original = self.web.fetch
+
+        def _always_429(url, **kwargs):
+            if "serpapi.com/search" in url or "/search?" in url:
+                return FetchResult(url=url, status=429,
+                                   error_kind="http_status",
+                                   error_message="HTTP 429")
+            return original(url, **kwargs)
+
+        web = _Web(pages=_station_pages())
+        web.fetch = _always_429
+        with mock.patch("discovery.djs.serpapi_provider.time.sleep"):
+            report = run_radio_discovery_job(
+                self.repo, _request().to_dict(), fetcher=web)
+        self.assertGreaterEqual(report["failure_categories"]["provider"], 1)
+        self.assertEqual(report["searches_failed"],
+                         report["failure_categories"]["provider"])
+        self.assertEqual(report["records_ingested"], 0)
+
     def test_second_run_merges_without_duplicating(self):
         run_radio_discovery_job(
             self.repo, _request().to_dict(), fetcher=self.web)
@@ -364,10 +437,11 @@ class StationJobTests(unittest.TestCase):
             raise AssertionError(
                 "radio jobs must never be routed to the DJ runner")
 
-        def _spy_radio(repository, config, *, fetcher=None):
+        def _spy_radio(repository, config, *, fetcher=None, request_budget=None):
             radio_calls.append(config)
             return run_radio_discovery_job(repository, config,
-                                           fetcher=fetcher)
+                                           fetcher=fetcher,
+                                           request_budget=request_budget)
 
         with mock.patch.dict(
                 discovery_jobs_mod._RUNNERS,
@@ -413,9 +487,13 @@ class StationJobTests(unittest.TestCase):
                     self.repo,
                     {"organization_type": "radio", "query": "community radio"},
                     fetcher=_Web(pages=_station_pages()))
-        self.assertEqual(len(recorded), 1)
-        self.assertEqual(recorded[0]["status"], "not_configured")
-        self.assertEqual(recorded[0]["organization_type"], "radio")
+        # The run first records its search reservation as "running", then
+        # releases it with the terminal not_configured row (no request was made).
+        self.assertEqual(len(recorded), 2, recorded)
+        self.assertEqual(recorded[0]["status"], "running")
+        self.assertEqual(recorded[-1]["status"], "not_configured")
+        self.assertEqual(recorded[-1]["queries_run"], 0)
+        self.assertEqual(recorded[-1]["organization_type"], "radio")
 
 
 if __name__ == "__main__":  # pragma: no cover

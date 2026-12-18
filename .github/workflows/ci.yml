@@ -1,0 +1,105 @@
+name: CI
+
+# Runs the full backend suite (entitlements, security, Phase 0/1 admin and
+# audit tests, migrations 0001-latest on a throwaway Supabase-like
+# PostgreSQL), the frontend build test and a syntax check of every
+# JavaScript file. Needs NO secrets: every credential variable is forced
+# empty, and the only database is the job's own service container.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          # Throwaway container, reachable only from this job.
+          POSTGRES_PASSWORD: ci-throwaway-superuser
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+
+    env:
+      # Never production: blank every production/database/provider setting.
+      MIE_PG_DSN: ""
+      DATABASE_URL: ""
+      SERPAPI_API_KEY: ""
+      SERPAPI_BASE_URL: ""
+      DJS_SEARCH_API_KEY: ""
+      DJS_SEARCH_BASE_URL: ""
+      GOOGLE_CLIENT_SECRET: ""
+      MIE_OPERATOR_TOKEN: ""
+      MIE_AUTOMATION_TOKEN: ""
+      # Live PostgreSQL tests: the service container above, as a role that
+      # owns its tables but is neither superuser nor BYPASSRLS (like
+      # production's backend role for RLS purposes).
+      MIE_TEST_PG_DSN: postgresql://mie_app:ci-throwaway-app@localhost:5432/mie_tests
+      PGPASSWORD: ci-throwaway-superuser
+      PYTHONDONTWRITEBYTECODE: "1"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest httpx
+
+      - name: Refuse any non-local database
+        run: |
+          python - <<'EOF'
+          import os, sys
+          from tests._db_safety import is_hosted_dsn, dsn_host
+          for var in ("MIE_PG_DSN", "DATABASE_URL"):
+              if os.environ.get(var, "").strip():
+                  sys.exit(f"{var} must be empty in CI")
+          host = dsn_host(os.environ["MIE_TEST_PG_DSN"])
+          if is_hosted_dsn(os.environ["MIE_TEST_PG_DSN"]) or host not in ("localhost", "127.0.0.1"):
+              sys.exit("MIE_TEST_PG_DSN must point at the local service container")
+          print("database target: local service container only")
+          EOF
+
+      - name: Prepare a Supabase-like test database
+        run: |
+          psql -h localhost -U postgres -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE mie_app LOGIN PASSWORD 'ci-throwaway-app' NOSUPERUSER NOBYPASSRLS NOCREATEROLE;
+          CREATE DATABASE mie_tests OWNER mie_app;
+          CREATE ROLE anon NOLOGIN NOBYPASSRLS;
+          CREATE ROLE authenticated NOLOGIN NOBYPASSRLS;
+          CREATE ROLE service_role NOLOGIN BYPASSRLS;
+          -- As on Supabase, the table owner can switch to the API roles.
+          GRANT anon, authenticated, service_role TO mie_app;
+          SQL
+
+      - name: JavaScript syntax check
+        run: |
+          find frontend -name node_modules -prune -o -name dist -prune -o \
+               \( -name '*.js' -o -name '*.mjs' \) -print0 \
+            | xargs -0 -n1 node --check
+
+      - name: Backend, security, entitlement, migration and frontend-build tests
+        run: python -m pytest -q -rfEs -p no:cacheprovider tests

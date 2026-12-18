@@ -192,10 +192,15 @@ class TestConnectionReuse(unittest.TestCase):
             [_discovery_record(), _discovery_record()], source="reuse-test")
         self.assertEqual(self.conn.cursor_count - before, 1)
 
-    def test_context_manager_called_exactly_once(self):
+    def test_one_commit_per_ingest_run(self):
+        """One transaction wraps the entire ingest run, not one per record
+        or per statement. It is committed explicitly: psycopg's ``with conn:``
+        would also close the shared connection (pg_store._write_block)."""
+        before = self.conn.commits
         self.storage.ingest_intelligence(
             [_discovery_record(), _discovery_record()], source="reuse-test")
-        self.assertEqual(self.conn.ctx_count, 1)
+        self.assertEqual(self.conn.commits - before, 1)
+        self.assertEqual(self.conn.ctx_count, 0)
 
     def test_connection_not_closed_between_records(self):
         report = self.storage.ingest_intelligence(

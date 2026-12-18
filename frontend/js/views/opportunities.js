@@ -333,7 +333,7 @@ export function renderOpportunitiesView(root, trackId) {
       }
       tracks.forEach((t) => {
         trackSelect.append(el("option", { value: t.track_id },
-          t.original_filename || t.track_id));
+          t.title || t.original_filename || t.track_id));
       });
       if (currentTrackId) {
         trackSelect.value = currentTrackId;

@@ -9,20 +9,59 @@
 <link rel="stylesheet" href="/css/app.css">
 </head>
 <body>
+<a class="skip-link" href="#view">Skip to content</a>
 <header id="app-header">
-  <a class="brand" href="#/">Music Intelligence Engine</a>
-  <a class="nav-link" href="#/stations">Stations</a>
-  <a class="nav-link" href="#/djs">DJs</a>
-  <a class="nav-link" href="#/tracks">My music</a>
-  <a class="nav-link" href="#/opportunities">Opportunities</a>
-  <a class="nav-link" href="#/outreach">Outreach</a>
+  <button id="nav-toggle" class="nav-toggle" type="button" aria-controls="app-nav" aria-expanded="false" aria-label="Open navigation">Menu</button>
+  <a class="brand" href="#/"><span class="brand-mark" aria-hidden="true">MIE</span> Music Intelligence Engine</a>
   <span class="spacer"></span>
-  <span id="basket-count" class="badge badge-accent" title="recipients selected for outreach (your working list)">selected: 0</span>
+  <span id="plan-badge" class="badge badge-muted nav-hidden" data-auth title="your plan"></span>
+  <span id="basket-count" class="badge badge-accent nav-hidden" data-auth title="recipients selected for outreach (your working list)">selected: 0</span>
+  <div id="account-area" class="account-area" aria-live="polite"></div>
 </header>
 
 <div id="layout">
-  <main id="view" aria-live="polite"></main>
+  <nav id="app-nav" class="app-nav" aria-label="Main navigation">
+    <div class="nav-group">
+      <p class="nav-heading">Discover</p>
+      <a class="nav-link" href="#/discover">Discovery hub</a>
+      <a class="nav-link" href="#/stations">Radio stations</a>
+      <a class="nav-link" href="#/djs">DJs</a>
+      <a class="nav-link" href="#/industry-targets/playlist_curator">Playlist curators</a>
+      <a class="nav-link" href="#/industry-targets/influencer_creator">Influencers &amp; creators</a>
+      <a class="nav-link" href="#/industry-targets/music_blog">Music blogs</a>
+      <a class="nav-link" href="#/industry-targets/label_ar">Labels &amp; A&amp;R</a>
+      <a class="nav-link" href="#/industry-targets/festival_event">Festivals &amp; events</a>
+      <a class="nav-link" href="#/industry-targets">All industry targets</a>
+      <a class="nav-link nav-hidden" data-auth href="#/opportunities">Opportunities</a>
+    </div>
+    <div class="nav-group nav-hidden" data-auth>
+      <p class="nav-heading">My workspace</p>
+      <a class="nav-link" href="#/">Dashboard</a>
+      <a class="nav-link" href="#/tracks">My music</a>
+      <a class="nav-link" href="#/outreach">Outreach</a>
+      <a class="nav-link" href="#/outreach-history">Outreach history</a>
+      <a class="nav-link" href="#/requests">Discovery requests</a>
+    </div>
+    <div class="nav-group">
+      <p class="nav-heading">Account</p>
+      <a class="nav-link nav-hidden" data-auth href="#/profile">Profile &amp; settings</a>
+      <a class="nav-link" href="#/plans">Plans &amp; billing</a>
+    </div>
+    <div class="nav-group nav-hidden" data-admin>
+      <p class="nav-heading">Admin</p>
+      <a id="admin-link" class="nav-link" href="#/admin">Admin Chamber</a>
+    </div>
+  </nav>
+  <main id="view" aria-live="polite" tabindex="-1"></main>
 </div>
+
+<footer class="page-foot">
+  <a href="/">Music Intelligence Engine</a>
+  <span class="foot-sep">·</span>
+  <a href="/privacy">Privacy Policy</a>
+  <span class="foot-sep">·</span>
+  <a href="/terms">Terms of Service</a>
+</footer>
 
 <noscript>This app requires JavaScript (served same-origin, no third-party scripts).</noscript>
 <script type="module" src="/js/app.js"></script>

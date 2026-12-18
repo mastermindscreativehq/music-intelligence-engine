@@ -84,12 +84,66 @@ def _oom_payload(row: dict, attempts: list[dict] | None = None) -> dict:
     }
 
 
+def _resolve_industry_target_recipient(repository, recipient: dict) -> dict:
+    """Resolve an industry target to one observed, provenance-backed route."""
+    target_id = (recipient.get("target_id") or recipient.get("identity_key")
+                 or "").strip()
+    if not target_id:
+        raise ValueError("industry_target_id_required")
+    rows, _total = repository.list_industry_targets(limit=10000, offset=0)
+    target = next((row for row in rows if row.get("target_id") == target_id), None)
+    if target is None:
+        raise ValueError("industry_target_not_found")
+    channels = repository.get_industry_target_channels(target_id)
+    email_channels = [row for row in channels
+                      if row.get("channel") in ("email", "submission_email")]
+    web_channels = [row for row in channels
+                    if row.get("channel") in ("submission_page", "contact_page")]
+    requested_email = (recipient.get("email") or "").strip()
+    requested_url = (recipient.get("submission_url") or "").strip()
+    if requested_email and requested_url:
+        raise ValueError("outreach_ambiguous_recipient")
+    selected = None
+    if requested_email:
+        selected = next((row for row in email_channels
+                         if row.get("value") == requested_email), None)
+    elif requested_url:
+        selected = next((row for row in web_channels
+                         if row.get("value") == requested_url), None)
+    elif email_channels:
+        selected = email_channels[0]
+    elif web_channels:
+        selected = web_channels[0]
+    if selected is None:
+        raise ValueError("industry_target_requires_observed_route")
+
+    resolved = dict(recipient)
+    resolved.update({
+        "target_id": target_id,
+        "identity_key": target_id,
+        "contact_uid": f"industry_target:{target_id}",
+        "target_type": "industry_target",
+        "name": recipient.get("name") or target.get("name"),
+        "role": recipient.get("role") or target.get("role"),
+        "organization": recipient.get("organization") or target.get("organization"),
+        "source_url": selected.get("source_url"),
+        "email": selected.get("value") if selected in email_channels else "",
+        "submission_url": selected.get("value") if selected in web_channels else None,
+    })
+    return resolved
+
+
 def create_outreach(repository, *, payload: dict,
-                    provider: EmailProvider = None, now: str = None) -> dict:
+                    provider: EmailProvider = None, now: str = None,
+                    owner_user_id: str | None = None) -> dict:
     """Create a fresh outreach message record (status ``ready``).
 
     ``payload`` is the operator-supplied outreach (recipient, optional
     track/context/sharing, subject, message). Nothing is sent here.
+
+    ``owner_user_id`` stamps first-class ownership when the creating operator
+    is authenticated; it stays NULL for anonymous creation so the historical
+    shared behavior is preserved.
 
     Recipient route — a record targets EITHER a verified email
     (``outreach_class == "email"``) OR a verified submission/contact web-form
@@ -108,7 +162,9 @@ def create_outreach(repository, *, payload: dict,
     (not an empty email) to distinguish the route.
     """
     provider = provider or LocalStubProvider()
-    recipient = payload.get("recipient") or {}
+    recipient = dict(payload.get("recipient") or {})
+    if recipient.get("target_type") == "industry_target":
+        recipient = _resolve_industry_target_recipient(repository, recipient)
     email = (recipient.get("email") or "").strip()
     submission_url = (recipient.get("submission_url") or "").strip()
     if email and submission_url:
@@ -148,6 +204,7 @@ def create_outreach(repository, *, payload: dict,
         "sharing": payload.get("sharing"),
         "status": DeliveryStatus.READY.value,
         "provider": provider.name,
+        "owner_user_id": owner_user_id,
         "created_at": ts,
         "updated_at": ts,
     }
@@ -155,8 +212,9 @@ def create_outreach(repository, *, payload: dict,
     return get_outreach(repository, outreach_id)
 
 
-def get_outreach(repository, outreach_id: str) -> dict | None:
-    row = repository.get_outreach(outreach_id)
+def get_outreach(repository, outreach_id: str,
+                 owner_user_id: str | None = None) -> dict | None:
+    row = repository.get_outreach(outreach_id, owner_user_id=owner_user_id)
     if row is None:
         return None
     attempts = repository.get_outreach_attempts(outreach_id)
@@ -165,18 +223,23 @@ def get_outreach(repository, outreach_id: str) -> dict | None:
 
 def list_outreach(repository, *, limit=50, offset=0,
                   status: str | None = None,
-                  exclude_dev: bool = False) -> tuple[list, int]:
+                  exclude_dev: bool = False,
+                  owner_user_id: str | None = None) -> tuple[list, int]:
     if status is not None and status not in OUTREACH_STATUSES:
         raise ValueError(
             "'status' must be one of: " + ", ".join(OUTREACH_STATUSES))
     rows = repository.list_outreach(limit=limit, offset=offset,
-                                    status=status, exclude_dev=exclude_dev)
+                                    status=status, exclude_dev=exclude_dev,
+                                    owner_user_id=owner_user_id)
     if exclude_dev:
         rows, total, dev_excluded = rows
-        rows = [get_outreach(repository, r["outreach_id"]) for r in rows]
+        rows = [get_outreach(repository, r["outreach_id"],
+                             owner_user_id=owner_user_id) for r in rows]
         return rows, total, dev_excluded
     rows, total = rows
-    return [get_outreach(repository, r["outreach_id"]) for r in rows], total
+    return [get_outreach(repository, r["outreach_id"],
+                         owner_user_id=owner_user_id)
+            for r in rows], total
 
 
 def record_outreach_event(repository, outreach_id: str, *, event: str,

@@ -1,12 +1,19 @@
 """Phase 6 tests: verification persistence, dual-backend parity,
 PostgreSQL migrations/storage guards, and the FastAPI application.
 
-Offline guarantees preserved: PostgreSQL integration is env-gated
-(MIE_PG_DSN) and skipped cleanly when absent; FastAPI runs in-process via
+Offline guarantees preserved: PostgreSQL integration is env-gated on the
+dedicated MIE_TEST_PG_DSN (a DISPOSABLE database, never the production
+MIE_PG_DSN; see tests/_db_safety.py) and skipped cleanly when absent; FastAPI runs in-process via
 TestClient over the SQLite reference backend.
 """
 
 from __future__ import annotations
+
+from tests._db_safety import SKIP_REASON, isolate_production_database, \
+    pg_test_dsn
+
+# Before backend.app is imported below (it loads .env).
+isolate_production_database()
 
 import contextlib
 import io
@@ -16,6 +23,7 @@ import re
 import tempfile
 import unittest
 import uuid
+from unittest import mock
 
 os.environ.setdefault("MIE_TEST_MARKER", "1")
 
@@ -315,8 +323,7 @@ class TestSqliteParity(ParityContractMixin, unittest.TestCase):
         self.assertIsInstance(storage, IntelligenceRepository)
 
 
-@unittest.skipUnless(os.environ.get("MIE_PG_DSN"),
-                     "PostgreSQL integration requires MIE_PG_DSN")
+@unittest.skipUnless(pg_test_dsn(), SKIP_REASON)
 class TestPostgresParity(ParityContractMixin, unittest.TestCase):
     """Live PostgreSQL parity, isolated in an ephemeral schema.
 
@@ -333,9 +340,11 @@ class TestPostgresParity(ParityContractMixin, unittest.TestCase):
     schema: str | None = None
 
     def setUp(self):
-        dsn = os.environ.get("MIE_PG_DSN")
+        # Only the dedicated disposable test database: never MIE_PG_DSN,
+        # which may be production (tests/_db_safety.py).
+        dsn = pg_test_dsn()
         if not dsn:
-            self.skipTest("PostgreSQL integration requires MIE_PG_DSN")
+            self.skipTest(SKIP_REASON)
         try:
             import psycopg
         except ImportError:  # pragma: no cover - env-dependent
@@ -361,7 +370,7 @@ class TestPostgresParity(ParityContractMixin, unittest.TestCase):
     def tearDown(self):
         if not self.schema:
             return
-        dsn = os.environ.get("MIE_PG_DSN")
+        dsn = pg_test_dsn()
         if dsn:
             try:
                 import psycopg  # pragma: no cover - always installed here
@@ -378,8 +387,7 @@ class TestPostgresParity(ParityContractMixin, unittest.TestCase):
         self.schema = None
 
     def make_storage(self):
-        return PostgresStorage(dsn=os.environ["MIE_PG_DSN"],
-                               search_path=self.schema)
+        return PostgresStorage(dsn=pg_test_dsn(), search_path=self.schema)
 
 
 # ---------------------------------------------------------------------------
@@ -561,9 +569,21 @@ class TestFastAPIApp(unittest.TestCase):
         storage.ingest_intelligence([record, real], source="api")
         cls.key = normalize_intelligence_record(record)[1]
         cls.real_key = normalize_intelligence_record(real)[1]
-        cls.client = TestClient(create_app(storage),
-                                raise_server_exceptions=False)
+        # Ingestion is automation-only (fail-closed). The client carries the
+        # automation credential for every request in this class.
+        env = mock.patch.dict(os.environ,
+                              {"MIE_AUTOMATION_TOKEN": "phase6-automation"})
+        env.start()
+        cls.addClassCleanup(env.stop)
+        cls.client = TestClient(
+            create_app(storage), raise_server_exceptions=False,
+            headers={"Authorization": "Bearer phase6-automation"})
         cls.storage = storage
+        # Directory reads are entitlement-scoped (auth.entitlements): reads
+        # run as the admin operator, who sees every record. Ingest keeps the
+        # automation credential above.
+        from tests.entitlement_helpers import operator_headers
+        cls.operator = operator_headers(storage)
         # LIFO: the DB connection closes before the temp dir is removed.
         cls.addClassCleanup(cls._tmp.cleanup)
         cls.addClassCleanup(storage.close)
@@ -571,7 +591,7 @@ class TestFastAPIApp(unittest.TestCase):
     # -- helpers -------------------------------------------------------------
 
     def get_json(self, path):
-        response = self.client.get(path)
+        response = self.client.get(path, headers=self.operator)
         return response.status_code, response.json()
 
     # -- contract ---------------------------------------------------------------
@@ -1051,9 +1071,10 @@ class TestPostgresConnectionReuse(unittest.TestCase):
     """Verify that ingest_intelligence and _ingest_one do NOT close the
     persistent connection via per-operation ``with self._conn:`` blocks.
 
-    The refactored code uses a single ``with self._conn:`` wrapping the
-    entire ingest run and passes a shared cursor to _ingest_one, so the
-    connection stays open across all operations.
+    The ingest run is one transaction (``_write_block``: commit or roll back
+    WITHOUT closing; psycopg's ``with conn:`` would close the connection at
+    the end of every run) and passes a shared cursor to _ingest_one, so the
+    connection stays open across all operations and after the run.
     """
 
     def setUp(self):
@@ -1061,22 +1082,25 @@ class TestPostgresConnectionReuse(unittest.TestCase):
         self.storage = PostgresStorage(conn=self.conn)
 
     def test_single_cursor_created_inside_transaction_for_full_ingest(self):
-        """ingest_intelligence creates one cursor inside the ``with self._conn:``
+        """ingest_intelligence creates one cursor inside the ``_write_block``
         block and reuses it for the run INSERT, every _ingest_one call, and
         the final UPDATE — no cursor creation outside the block."""
         before = self.conn.cursor_count
         self.storage.ingest_intelligence(
             [_discovery_record(), _discovery_record()], source="reuse-test")
         # Exactly 1 cursor created during the entire ingest (inside the
-        # single ``with self._conn:`` transaction block).
+        # single ``_write_block`` transaction).
         self.assertEqual(self.conn.cursor_count - before, 1)
 
-    def test_context_manager_called_exactly_once_per_ingest(self):
-        """A single __enter__ / __exit__ pair wraps the entire ingest run,
-        not one per record or per statement."""
+    def test_one_commit_per_ingest_run(self):
+        """One transaction wraps the entire ingest run, not one per record
+        or per statement. It is committed explicitly: psycopg's ``with conn:``
+        would also close the shared connection (pg_store._write_block)."""
+        before = self.conn.commits
         self.storage.ingest_intelligence(
             [_discovery_record(), _discovery_record()], source="reuse-test")
-        self.assertEqual(self.conn.ctx_count, 1)
+        self.assertEqual(self.conn.commits - before, 1)
+        self.assertEqual(self.conn.ctx_count, 0)
 
     def test_connection_not_closed_between_records(self):
         """Multiple records ingested in one run all share the same cursor and

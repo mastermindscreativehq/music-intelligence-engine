@@ -22,8 +22,16 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from auth.service import AuthService
 from backend.routes import dispatch
+from tests.entitlement_helpers import as_operator
+
+# Directory reads are entitlement-scoped (auth.entitlements); these tests
+# cover data behaviour, so calls without explicit headers run as the admin
+# operator. Calls that pass headers (anonymous checks) are unchanged.
+dispatch = as_operator(dispatch)
 from backend.webapp import DEFAULT_STATIC_ROOT
 from database.service import PersistenceService
 from djs import service as dj_service
@@ -69,6 +77,24 @@ class _Base(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.mkdtemp()
         self.service = PersistenceService(os.path.join(self._tmp, "test.db"))
+        # Outreach is personal: creating one requires a real session token.
+        # The operator is an admin: deleting a shared DJ record is admin-only
+        # (Phase 0, audit H1; non-admin 403 is in test_entitlements_matrix).
+        self.auth = AuthService(self.service)
+        operator = self.auth.create_user("phase4a@example.com")
+        self.service.vault_update_user(operator["user_id"],
+                                       {"is_admin": True, "plan": "label"})
+        self.headers = {
+            "authorization": "Bearer " + self.auth.create_session(
+                operator["user_id"])["session_token"],
+        }
+        # DJ creation is automation-only (fail-closed); DJ removal needs the
+        # operator session above. Both are supplied explicitly per request.
+        env = mock.patch.dict(os.environ,
+                              {"MIE_AUTOMATION_TOKEN": "phase4a-automation"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.automation = {"Authorization": "Bearer phase4a-automation"}
 
     def tearDown(self):
         self.service.close()
@@ -81,7 +107,8 @@ class _Base(unittest.TestCase):
 
     def _post_dj(self, payload):
         return dispatch(self.service, "POST", "/api/v1/djs", {},
-                        json.dumps(payload).encode("utf-8"))
+                        json.dumps(payload).encode("utf-8"),
+                        headers=self.automation)
 
 
 class TestDjExistsWithoutStation(_Base):
@@ -107,7 +134,7 @@ class TestDjExistsWithoutStation(_Base):
 
         status, env = dispatch(
             self.service, "DELETE",
-            f"/api/v1/djs/{detail['dj_id']}", {})
+            f"/api/v1/djs/{detail['dj_id']}", {}, headers=self.headers)
         self.assertEqual(status, 200)
         self.assertEqual(self._dj_total(), 0)
 
@@ -178,24 +205,31 @@ class TestNoStationContactAutoConversion(_Base):
         self.assertEqual(self._outreach_total(), 0)
         # Creating outreach for this DJ targets the dj identity, never the
         # station, and requires no station involvement.
+        payload = json.dumps({
+            "recipient": {
+                "contact_uid": "dj:" + dj_id,
+                "identity_key": "dj:" + dj_id,
+                "target_type": "dj",
+                "name": "DJ Ashanti",
+                "role": "open-format DJ",
+                "email": "booking@djashanti.example",
+                "organization": "DJ Ashanti",
+                "outreach_class": "email",
+                "source_url": "https://djashanti.example/contact",
+            },
+            "track": None,
+            "subject": "New release",
+            "message": "Hi",
+        }).encode("utf-8")
+        # Personal-data gate: outreach cannot be created anonymously.
+        anon_status, anon_env = dispatch(
+            self.service, "POST", "/api/v1/outreach", {}, payload,
+            headers=None)
+        self.assertEqual((anon_status, anon_env["error"]["code"]),
+                         (401, "unauthorized"))
+        self.assertEqual(self._outreach_total(), 0)
         status, env = dispatch(self.service, "POST", "/api/v1/outreach", {},
-                               json.dumps({
-                                   "recipient": {
-                                       "contact_uid": "dj:" + dj_id,
-                                       "identity_key": "dj:" + dj_id,
-                                       "target_type": "dj",
-                                       "name": "DJ Ashanti",
-                                       "role": "open-format DJ",
-                                       "email": "booking@djashanti.example",
-                                       "organization": "DJ Ashanti",
-                                       "outreach_class": "email",
-                                       "source_url":
-                                           "https://djashanti.example/contact",
-                                   },
-                                   "track": None,
-                                   "subject": "New release",
-                                   "message": "Hi",
-                               }).encode("utf-8"))
+                               payload, headers=self.headers)
         self.assertEqual(status, 201)
         self.assertEqual(self._outreach_total(), 1)
         # The station pipeline stays untouched by the DJ record.

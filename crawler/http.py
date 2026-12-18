@@ -14,8 +14,10 @@ FetchResult`` can replace it (tests use a fixture-backed fake).
 
 from __future__ import annotations
 
+import http.client
 import logging
 import socket
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -29,6 +31,120 @@ DEFAULT_USER_AGENT = (
 )
 
 logger = logging.getLogger("mie.crawler.http")
+
+
+class RedirectBlocked(Exception):
+    """A redirect target was refused by the URL guard; it was never contacted."""
+
+
+class PinRegistry:
+    """Addresses verified for each hostname. Guarded connections use only these.
+
+    Pinning defeats DNS rebinding: the name is resolved and judged once, and
+    the socket connects to those judged addresses. The hostname itself is
+    still used for the Host header and for TLS (SNI and certificate checks).
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pins: dict[str, tuple[str, ...]] = {}
+
+    def pin(self, host: str, addresses) -> None:
+        values = tuple(str(a) for a in addresses)
+        if not values:
+            raise ValueError("no verified address to pin")
+        with self._lock:
+            self._pins[host.lower()] = values
+
+    def lookup(self, host: str) -> tuple[str, ...]:
+        with self._lock:
+            return self._pins.get(host.lower(), ())
+
+
+def _connect_pinned(conn, registry: PinRegistry, *, tls: bool) -> None:
+    """Open the socket to a verified address; fail closed if none is pinned."""
+    addresses = registry.lookup(conn.host)
+    if not addresses:
+        raise ConnectionError(
+            f"no verified address pinned for {conn.host!r}; refusing to connect")
+    last_error: OSError | None = None
+    for address in addresses:
+        try:
+            sock = socket.create_connection(
+                (address, conn.port), conn.timeout, conn.source_address)
+        except OSError as exc:
+            last_error = exc
+            continue
+        try:
+            if tls:
+                # server_hostname is the NAME, so SNI and certificate
+                # verification check the hostname, not the pinned IP.
+                conn.sock = conn._context.wrap_socket(
+                    sock, server_hostname=conn.host)
+            else:
+                conn.sock = sock
+            return
+        except OSError as exc:
+            sock.close()
+            last_error = exc
+    raise last_error or OSError(f"no usable pinned address for {conn.host!r}")
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    _registry: PinRegistry | None = None
+
+    def connect(self) -> None:
+        _connect_pinned(self, self._registry, tls=False)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    _registry: PinRegistry | None = None
+
+    def connect(self) -> None:
+        _connect_pinned(self, self._registry, tls=True)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, registry: PinRegistry) -> None:
+        super().__init__()
+        self._registry = registry
+
+    def http_open(self, req):
+        conn = type("_PinnedHTTP", (_PinnedHTTPConnection,),
+                    {"_registry": self._registry})
+        return self.do_open(conn, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, registry: PinRegistry) -> None:
+        super().__init__()
+        self._registry = registry
+
+    def https_open(self, req):
+        conn = type("_PinnedHTTPS", (_PinnedHTTPSConnection,),
+                    {"_registry": self._registry})
+        # Same arguments as the stdlib handler (check_hostname is not passed:
+        # the default context verifies hostnames and certificates).
+        return self.do_open(conn, req, context=self._context)
+
+
+class _GuardedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-run the URL guard on every redirect hop before it is followed.
+
+    ``redirect_request`` runs before the new request is issued, so a refused
+    redirect target (for example a cloud metadata address) is never connected.
+    """
+
+    def __init__(self, guard) -> None:
+        self._guard = guard
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            self._guard(newurl)
+        except Exception as exc:
+            raise RedirectBlocked(
+                f"redirect to {newurl!r} refused: {exc}") from exc
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def utc_now_iso() -> str:
@@ -46,13 +162,25 @@ class FetchResult:
     body: str | None = None
     error_kind: str | None = None   # timeout|dns_error|http_status|invalid_url|
                                     # content_type|too_large|connection_error|
-                                    # ssl_error|robots_disallowed|unexpected
+                                    # ssl_error|robots_disallowed|ssrf_blocked|
+                                    # unexpected
     error_message: str | None = None
     fetched_at: str = field(default_factory=utc_now_iso)
 
     @property
     def ok(self) -> bool:
         return self.error_kind is None and self.body is not None
+
+
+def _open(opener, request, timeout):
+    """Open via the guarded opener when present, else plain urlopen.
+
+    With no opener the call is exactly ``urllib.request.urlopen(request,
+    timeout=timeout)``, so unguarded callers behave as before.
+    """
+    if opener is not None:
+        return opener.open(request, timeout=timeout)
+    return urllib.request.urlopen(request, timeout=timeout)
 
 
 class RateLimiter:
@@ -78,10 +206,11 @@ class RobotsCache:
     """Per-host robots.txt cache built on urllib.robotparser."""
 
     def __init__(self, user_agent: str, timeout: float,
-                 enabled: bool = True) -> None:
+                 enabled: bool = True, opener=None) -> None:
         self.user_agent = user_agent
         self.timeout = timeout
         self.enabled = enabled
+        self.opener = opener  # guarded opener when a URL guard is configured
         self._cache: dict[str, urllib.robotparser.RobotFileParser] = {}
 
     def allows(self, url: str) -> bool:
@@ -122,7 +251,7 @@ class RobotsCache:
             headers={"User-Agent": self.user_agent,
                      "Accept": "text/plain,*/*"})
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as resp:
+            with _open(self.opener, request, self.timeout) as resp:
                 status = int(getattr(resp, "status", 0) or 0)
                 if status == 401 or status == 403:
                     parser.disallow_all = True
@@ -156,13 +285,41 @@ class StdlibHttpFetcher:
         user_agent: str = DEFAULT_USER_AGENT,
         allowed_content_types: tuple[str, ...] = (
             "text/html", "application/xhtml+xml", "text/plain"),
+        url_guard=None,
     ) -> None:
+        """``url_guard(url)`` is called before every request this fetcher makes:
+        the URL itself, before robots.txt, and each redirect target. It must
+        raise to refuse the URL. ``None`` (the default) disables the guard."""
         self.timeout = timeout_seconds
         self.max_bytes = max_bytes
         self.user_agent = user_agent
         self.rate_limiter = RateLimiter(rate_limit_seconds)
-        self.robots = RobotsCache(user_agent, timeout_seconds, respect_robots)
+        self.url_guard = url_guard
+        self._pins = PinRegistry()
+        # Guarded fetches never use an environment proxy: a proxy would resolve
+        # the name itself and bypass both the address check and the pin.
+        self._opener = (
+            urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                _PinnedHTTPHandler(self._pins),
+                _PinnedHTTPSHandler(self._pins),
+                _GuardedRedirectHandler(self._guard_and_pin))
+            if url_guard is not None else None)
+        self.robots = RobotsCache(user_agent, timeout_seconds, respect_robots,
+                                  opener=self._opener)
         self.allowed_content_types = tuple(allowed_content_types)
+
+    def _guard_and_pin(self, url: str) -> None:
+        """Judge the URL's host, then pin its connections to the judged IPs.
+
+        Runs before every request this fetcher makes, including redirect hops.
+        Any exception refuses the URL; the caller maps it to ``ssrf_blocked``.
+        """
+        addresses = self.url_guard(url)
+        if not addresses:
+            raise ValueError("URL guard returned no verified address")
+        host = (urllib.request.urlsplit(url).hostname or "").strip("[]")
+        self._pins.pin(host, addresses)
 
     def fetch(self, url: str, *, timeout: float | None = None) -> FetchResult:
         result = FetchResult(url=url)
@@ -174,6 +331,15 @@ class StdlibHttpFetcher:
             result.error_kind = "invalid_url"
             result.error_message = "only http/https URLs are fetched"
             return result
+        if self.url_guard is not None:
+            # Checked before robots.txt, which is itself a network request.
+            try:
+                self._guard_and_pin(url)
+            except Exception as exc:
+                result.error_kind = "ssrf_blocked"
+                result.error_message = str(exc)
+                logger.info("page_fetch event=page_fetched status=ssrf_blocked")
+                return result
         if not self.robots.allows(url):
             result.error_kind = "robots_disallowed"
             result.error_message = "disallowed by robots.txt"
@@ -192,14 +358,17 @@ class StdlibHttpFetcher:
             },
         )
         try:
-            with urllib.request.urlopen(
-                    request, timeout=self.timeout if timeout is None else timeout
-            ) as resp:
+            with _open(self._opener, request,
+                       self.timeout if timeout is None else timeout) as resp:
                 result.status = int(getattr(resp, "status", 0) or 0)
                 result.final_url = resp.geturl()
                 raw_type = resp.headers.get("Content-Type", "") if resp.headers else ""
                 result.content_type = raw_type.split(";", 1)[0].strip().lower()
                 payload = resp.read(self.max_bytes + 1)
+        except RedirectBlocked as exc:
+            result.error_kind = "ssrf_blocked"
+            result.error_message = str(exc)
+            return result
         except urllib.error.HTTPError as exc:
             result.status = int(exc.code)
             result.error_kind = "http_status"

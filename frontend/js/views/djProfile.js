@@ -20,6 +20,8 @@ import { chips, el } from "../dom.js";
 import { djsHref, outreachHref } from "../router.js";
 import { stationLocation } from "./stationLocation.js";
 import { djStatusChip } from "./status.js";
+import { openOutreachModal } from "./outreachModal.js";
+import { requiresAuthForRecord, revealForAdmins } from "./gate.js";
 
 function errorBanner(error) {
   const detail = error instanceof ApiError
@@ -56,6 +58,30 @@ function djWebform(detail) {
 
 function djOrganization(detail) {
   return detail.station_name || detail.platform || detail.name || "DJ";
+}
+
+/* Build the composer recipient for this DJ from source-backed facts only.
+ * A recipient has an email OR a verified submission URL — never a
+ * constructed address; the composer itself refuses an empty recipient. */
+function djRecipient(detail) {
+  const uid = "dj:" + detail.dj_id;
+  const email = djEmail(detail);
+  const webform = djWebform(detail);
+  const sourceUrl = email ? email.source_url
+    : (webform ? webform.source_url : (detail.source_urls || [])[0] || null);
+  return {
+    contact_uid: uid,
+    identity_key: uid,
+    target_type: "dj",
+    station_name: djOrganization(detail),
+    organization: djOrganization(detail),
+    name: detail.stage_name || detail.name || "DJ",
+    role: detail.role || null,
+    email: email ? email.value : "",
+    source_url: sourceUrl || null,
+    outreach_class: email ? "email" : "webform",
+    submission_url: webform ? webform.value : null,
+  };
 }
 
 /* ---------------------------------------------------------------------------
@@ -144,17 +170,22 @@ function submissionSection(detail) {
 function releaseSelector() {
   const select = el("select", { name: "release", id: "dj-release" });
   select.append(el("option", { value: "" }, "no music attached"));
+  if (!api.isLoggedIn()) {
+    select.append(el("option", { value: "", disabled: true },
+      "(Sign in to attach a release from My music)"));
+    return select;
+  }
   api.tracks({ status: "ready", limit: 200 })
     .then((data) => {
       const list = data.tracks || [];
       if (list.length === 0) {
         select.append(el("option", { value: "", disabled: true },
-          "(My music is empty — upload an MP3 first)"));
+          "(My music is empty — add a release first)"));
         return;
       }
       for (const track of list) {
         const option = el("option", { value: track.track_id },
-          track.original_filename || track.track_id);
+          track.title || track.original_filename || track.track_id);
         select.append(option);
       }
     })
@@ -265,6 +296,22 @@ function outreachSection(detail, basket, onStagedChange) {
   start.addEventListener("click", () =>
     startOutreach(detail, basket, start, status));
 
+  /* Connect this discovered DJ straight to the single composer — the same
+   * account-free path a station/opportunity uses — without first creating a
+   * record. Offered only when a source-backed route exists. */
+  const hasRoute = Boolean(djEmail(detail)) || Boolean(djWebform(detail));
+  const composeNow = hasRoute ? el("button", {}, "Compose & hand off") : null;
+  if (composeNow) {
+    composeNow.addEventListener("click", () => {
+      const release = document.getElementById("dj-release");
+      openOutreachModal({
+        recipient: djRecipient(detail),
+        stationName: djOrganization(detail),
+        preselectedTrackId: release ? release.value : "",
+      });
+    });
+  }
+
   const remove = el("button", { class: "subtle" }, "Remove DJ");
   remove.addEventListener("click", async () => {
     if (!window.confirm(
@@ -305,8 +352,12 @@ function outreachSection(detail, basket, onStagedChange) {
           messageInput))),
     el("div", { class: "actions-row" },
       add,
+      composeNow,
       start,
-      remove,
+      // Removing a shared DJ record is admin-only (server-enforced). The
+      // control is shown to admins only instead of a button that can only
+      // fail for everyone else.
+      revealForAdmins(remove),
       el("a", { class: "linkish", href: outreachHref },
         "View prepared records →")),
     status);
@@ -399,6 +450,7 @@ function intelligenceDetails(detail) {
  * ------------------------------------------------------------------------- */
 
 export function renderDJProfileView(root, djId, basket) {
+  if (requiresAuthForRecord(root, "DJ")) return;
   root.append(el("p", { class: "dim" }, "Loading…"));
 
   api.dj(djId).then((detail) => {
