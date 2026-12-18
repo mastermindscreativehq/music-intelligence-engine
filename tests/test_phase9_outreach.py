@@ -191,6 +191,15 @@ class OutreachDispatchTests(unittest.TestCase):
             "authorization": "Bearer " + self.auth.create_session(
                 user["user_id"])["session_token"],
         }
+        # Outreach may only name a directory record the caller can view
+        # (entitled_reads.guard_outreach_recipient), so the station this
+        # test writes to is stored and released into the free pool.
+        from tests.test_entitlements_matrix import _station_record
+        from tests.test_phase8_submissions import _identity_key
+        station = _station_record("wfmu")
+        self.svc.ingest_intelligence([station], source="tests")
+        self.station_key = _identity_key(station)
+        self.svc.vault_release("stations", [self.station_key], "free_pool")
 
     def tearDown(self):
         self.svc.close()
@@ -198,7 +207,9 @@ class OutreachDispatchTests(unittest.TestCase):
         os.unlink(self._tmp.name)
 
     def test_post_get_event_roundtrip(self):
-        body = json.dumps(_payload()).encode("utf-8")
+        payload = _payload()
+        payload["recipient"]["identity_key"] = self.station_key
+        body = json.dumps(payload).encode("utf-8")
         status, env = dispatch(self.svc, "POST", "/api/v1/outreach", {},
                                body, headers=self.headers)
         self.assertEqual(status, 201)

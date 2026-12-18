@@ -1071,9 +1071,10 @@ class TestPostgresConnectionReuse(unittest.TestCase):
     """Verify that ingest_intelligence and _ingest_one do NOT close the
     persistent connection via per-operation ``with self._conn:`` blocks.
 
-    The refactored code uses a single ``with self._conn:`` wrapping the
-    entire ingest run and passes a shared cursor to _ingest_one, so the
-    connection stays open across all operations.
+    The ingest run is one transaction (``_write_block``: commit or roll back
+    WITHOUT closing; psycopg's ``with conn:`` would close the connection at
+    the end of every run) and passes a shared cursor to _ingest_one, so the
+    connection stays open across all operations and after the run.
     """
 
     def setUp(self):
@@ -1081,22 +1082,25 @@ class TestPostgresConnectionReuse(unittest.TestCase):
         self.storage = PostgresStorage(conn=self.conn)
 
     def test_single_cursor_created_inside_transaction_for_full_ingest(self):
-        """ingest_intelligence creates one cursor inside the ``with self._conn:``
+        """ingest_intelligence creates one cursor inside the ``_write_block``
         block and reuses it for the run INSERT, every _ingest_one call, and
         the final UPDATE — no cursor creation outside the block."""
         before = self.conn.cursor_count
         self.storage.ingest_intelligence(
             [_discovery_record(), _discovery_record()], source="reuse-test")
         # Exactly 1 cursor created during the entire ingest (inside the
-        # single ``with self._conn:`` transaction block).
+        # single ``_write_block`` transaction).
         self.assertEqual(self.conn.cursor_count - before, 1)
 
-    def test_context_manager_called_exactly_once_per_ingest(self):
-        """A single __enter__ / __exit__ pair wraps the entire ingest run,
-        not one per record or per statement."""
+    def test_one_commit_per_ingest_run(self):
+        """One transaction wraps the entire ingest run, not one per record
+        or per statement. It is committed explicitly: psycopg's ``with conn:``
+        would also close the shared connection (pg_store._write_block)."""
+        before = self.conn.commits
         self.storage.ingest_intelligence(
             [_discovery_record(), _discovery_record()], source="reuse-test")
-        self.assertEqual(self.conn.ctx_count, 1)
+        self.assertEqual(self.conn.commits - before, 1)
+        self.assertEqual(self.conn.ctx_count, 0)
 
     def test_connection_not_closed_between_records(self):
         """Multiple records ingested in one run all share the same cursor and

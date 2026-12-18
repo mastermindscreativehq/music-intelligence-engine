@@ -20,6 +20,11 @@ import { requiresAuth } from "./views/gate.js";
 import { renderStationView, teardownStationView } from "./views/station.js";
 import { renderTracksView } from "./views/tracks.js";
 import { renderAdminView } from "./views/admin.js";
+import { renderDiscoverView } from "./views/discover.js";
+import { renderPlansView } from "./views/plans.js";
+import { renderRequestsView } from "./views/requests.js";
+import { renderTargetProfileView } from "./views/targetProfile.js";
+import { currentPlan, currentUser, PLAN_NAMES } from "./session.js";
 
 const viewRoot = document.getElementById("view");
 const basketCount = document.getElementById("basket-count");
@@ -37,12 +42,49 @@ function syncChrome() {
   for (const node of authOnlyNodes) {
     node.classList.toggle("nav-hidden", !authed);
   }
-  const admin = document.querySelector("[data-admin]");
-  if (admin) admin.classList.add("nav-hidden");
-  if (authed) api.me().then((data) => {
-    if (admin) admin.classList.toggle("nav-hidden", !data.user?.is_admin);
-  }).catch(() => {});
+  const adminNodes = Array.from(document.querySelectorAll("[data-admin]"));
+  for (const node of adminNodes) node.classList.add("nav-hidden");
+  const planBadge = document.getElementById("plan-badge");
+  if (!authed) return;
+  currentUser().then((user) => {
+    for (const node of adminNodes) node.classList.toggle("nav-hidden", !user?.is_admin);
+  });
+  if (planBadge) {
+    currentPlan().then((report) => {
+      const plan = report && report.plan;
+      planBadge.textContent = plan && plan.id ? `${PLAN_NAMES[plan.id] || plan.name} plan` : "";
+      planBadge.classList.toggle("nav-hidden", !(plan && plan.id));
+    }).catch(() => planBadge.classList.add("nav-hidden"));
+  }
 }
+
+// Highlight the current destination in the sidebar and close the mobile
+// drawer after navigating.
+const nav = document.getElementById("app-nav");
+const navToggle = document.getElementById("nav-toggle");
+function markActiveLink() {
+  const hash = location.hash || "#/";
+  for (const link of nav ? nav.querySelectorAll("a.nav-link") : []) {
+    const href = link.getAttribute("href");
+    const active = href === hash
+      || (href === "#/stations" && hash.startsWith("#/station/"))
+      || (href === "#/djs" && hash.startsWith("#/dj/"))
+      || (href === "#/opportunities" && hash.startsWith("#/opportunities/"));
+    link.classList.toggle("active", active);
+    if (active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  document.body.classList.remove("nav-open");
+  if (navToggle) navToggle.setAttribute("aria-expanded", "false");
+}
+if (navToggle) {
+  navToggle.addEventListener("click", () => {
+    const open = document.body.classList.toggle("nav-open");
+    navToggle.setAttribute("aria-expanded", String(open));
+  });
+}
+window.addEventListener("hashchange", markActiveLink);
+markActiveLink();
 
 const basket = new Basket(window.sessionStorage);
 
@@ -122,9 +164,26 @@ startRouter(viewRoot, {
     teardownStationView();
     renderDJsView(root);
   },
-  industryTargets(root) {
+  industryTargets(root, category) {
     teardownStationView();
-    renderIndustryTargetsView(root);
+    renderIndustryTargetsView(root, category);
+  },
+  target(root, targetId) {
+    teardownStationView();
+    renderTargetProfileView(root, targetId);
+  },
+  discover(root) {
+    teardownStationView();
+    renderDiscoverView(root);
+  },
+  plans(root) {
+    teardownStationView();
+    renderPlansView(root);
+  },
+  requests(root) {
+    teardownStationView();
+    if (requiresAuth(root, "Discovery requests")) return;
+    renderRequestsView(root);
   },
   dj(root, djId) {
     renderDJProfileView(root, djId, basket);

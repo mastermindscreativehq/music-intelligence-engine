@@ -349,8 +349,8 @@ export const api = {
     send(API_BASE_URL + "/api/v1/auth/profile",
       { method: "PATCH", body: JSON.stringify({ name }),
         headers: { "Content-Type": "application/json" } }),
-  // Truthful entitlement report for this deployment (no billing is
-  // configured; every signed-in operator has full access).
+  // Truthful plan report: the caller's real plan, limits and pool usage,
+  // the plan catalog, and whether online billing exists.
   plan: () => request(API_BASE_URL + "/api/v1/plan"),
   // Email delivery providers this backend can actually send through, each
   // with its true capability flags and its connect/disconnect paths. The
@@ -409,17 +409,37 @@ export const api = {
   deleteDj: (id) =>
     send(API_BASE_URL + `/api/v1/djs/${encodeURIComponent(id)}`,
       { method: "DELETE" }),
-  createDiscoveryRequest: (payload) => send(API_BASE_URL + "/api/v1/discovery-requests", { method: "POST", body: JSON.stringify(payload), headers: { "Content-Type": "application/json" } }),
-  discoveryRequests: () => request(API_BASE_URL + "/api/v1/discovery-requests"),
-  updateDiscoveryRequest: (id, payload) => send(API_BASE_URL + `/api/v1/discovery-requests/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload), headers: { "Content-Type": "application/json" } }),
-  adminUsers: () => request(API_BASE_URL + "/api/v1/admin/users"),
-  updateAdminUser: (id, payload) => send(API_BASE_URL + `/api/v1/admin/users/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload), headers: { "Content-Type": "application/json" } }),
-  releaseVault: (payload) => send(API_BASE_URL + "/api/v1/admin/vault/release", { method: "POST", body: JSON.stringify(payload), headers: { "Content-Type": "application/json" } }),
-  launchDiscovery: (payload) => send(API_BASE_URL + "/api/v1/discovery/jobs", { method: "POST", body: JSON.stringify(payload), headers: { "Content-Type": "application/json" } }),
+  // Custom discovery requests (Pro/Label, monthly quota; backend-enforced).
+  createDiscoveryRequest: (payload) => sendJson("POST", "/api/v1/discovery-requests", payload),
+  discoveryRequests: (params) => request(API_BASE_URL + "/api/v1/discovery-requests", params),
+  updateDiscoveryRequest: (id, payload) =>
+    sendJson("PATCH", `/api/v1/discovery-requests/${encodeURIComponent(id)}`, payload),
+  fulfilDiscoveryRequest: (id, payload) =>
+    sendJson("POST", `/api/v1/discovery-requests/${encodeURIComponent(id)}/fulfil`, payload),
+  // Admin Chamber. Every route is admin-only on the server (401/403 otherwise).
+  adminUsers: (params) => request(API_BASE_URL + "/api/v1/admin/users", params),
+  updateAdminUser: (id, payload) =>
+    sendJson("PATCH", `/api/v1/admin/users/${encodeURIComponent(id)}`, payload),
+  adminVault: (params) => request(API_BASE_URL + "/api/v1/admin/vault", params),
+  releaseVault: (payload) => sendJson("POST", "/api/v1/admin/vault/release", payload),
+  adminAudit: (params) => request(API_BASE_URL + "/api/v1/admin/audit", params),
+  // Admin-session discovery launcher: same job runner and SerpAPI budget as
+  // the automation endpoint, attributed to the signed-in admin.
+  launchDiscovery: (payload) => sendJson("POST", "/api/v1/admin/discovery/jobs", payload),
+  discoveryJobs: (params) => request(API_BASE_URL + "/api/v1/admin/discovery/jobs", params),
+  discoveryJob: (runId) =>
+    request(API_BASE_URL + `/api/v1/admin/discovery/jobs/${encodeURIComponent(runId)}`),
   setAuthToken,
   adoptAuthFromUrl,
   redeemAuthHandoff,
 };
+
+function sendJson(method, path, payload) {
+  return send(API_BASE_URL + path, {
+    method, body: JSON.stringify(payload || {}),
+    headers: { "Content-Type": "application/json" },
+  });
+}
 
 /* Phase 8 addition: POST-capable companion to request(), sharing the same
  * envelope conventions and typed errors. request() above is intentionally

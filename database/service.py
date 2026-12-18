@@ -954,7 +954,7 @@ class PersistenceService(VaultStoreMixin, AuthStoreMixin):
 
         # Entitlement scope (auth.entitlements): part of the BASE clauses, so
         # totals and every excluded-count are scoped to what the caller may see.
-        _vis = scope_sql(visibility, "?")
+        _vis = scope_sql(visibility, "?", "stations")
         if _vis is not None:
             clauses.append(_vis[0])
             params.extend(_vis[1])
@@ -1967,7 +1967,7 @@ class PersistenceService(VaultStoreMixin, AuthStoreMixin):
 
         # Entitlement scope (auth.entitlements): part of the BASE clauses, so
         # totals and every excluded-count are scoped to what the caller may see.
-        _vis = scope_sql(visibility, "?")
+        _vis = scope_sql(visibility, "?", "djs")
         if _vis is not None:
             clauses.append(_vis[0])
             params.extend(_vis[1])
@@ -2170,13 +2170,18 @@ class PersistenceService(VaultStoreMixin, AuthStoreMixin):
         limit: int = 100,
         offset: int = 0,
         visibility=None,
+        q: str | None = None,
+        genre: str | None = None,
+        platform: str | None = None,
+        state_or_region: str | None = None,
+        has_contact: bool | None = None,
     ) -> tuple[list[dict], int]:
         clauses: list[str] = []
         params: list[object] = []
 
         # Entitlement scope (auth.entitlements): part of the BASE clauses, so
         # totals and every excluded-count are scoped to what the caller may see.
-        _vis = scope_sql(visibility, "?")
+        _vis = scope_sql(visibility, "?", "industry_targets")
         if _vis is not None:
             clauses.append(_vis[0])
             params.extend(_vis[1])
@@ -2186,6 +2191,12 @@ class PersistenceService(VaultStoreMixin, AuthStoreMixin):
         if country:
             clauses.append("UPPER(COALESCE(country, '')) = ?")
             params.append(country.strip().upper())
+        from database.target_filters import industry_target_clauses
+        extra, extra_params = industry_target_clauses(
+            "?", q=q, genre=genre, platform=platform,
+            state_or_region=state_or_region, has_contact=has_contact)
+        clauses += extra
+        params += extra_params
         where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._lock:
             total = int(
@@ -2199,30 +2210,40 @@ class PersistenceService(VaultStoreMixin, AuthStoreMixin):
                 "ORDER BY first_stored_at DESC, target_id ASC LIMIT ? OFFSET ?",
                 [*params, int(limit), int(offset)],
             ).fetchall()
-        items: list[dict] = []
-        for r in rows:
-            item = dict(r)
-            for col in ("genres", "formats", "source_urls"):
-                raw_val = item.get(col)
-                if isinstance(raw_val, str):
-                    try:
-                        import json as _json
-                        item[col] = _json.loads(raw_val)
-                    except Exception:
-                        item[col] = []
-                elif raw_val is None:
-                    item[col] = []
-            raw_ver = item.get("verification")
-            if isinstance(raw_ver, str):
-                try:
-                    import json as _json
-                    item["verification"] = _json.loads(raw_ver) or {}
-                except Exception:
-                    item["verification"] = {}
-            elif raw_ver is None:
-                item["verification"] = {}
-            items.append(item)
+        items = [self._industry_target_item(r) for r in rows]
         return items, total
+
+    @staticmethod
+    def _industry_target_item(r) -> dict:
+        """One stored industry-target row as its API dict (JSON decoded)."""
+        import json as _json
+        item = dict(r)
+        for col in ("genres", "formats", "source_urls"):
+            raw_val = item.get(col)
+            if isinstance(raw_val, str):
+                try:
+                    item[col] = _json.loads(raw_val)
+                except Exception:
+                    item[col] = []
+            elif raw_val is None:
+                item[col] = []
+        raw_ver = item.get("verification")
+        if isinstance(raw_ver, str):
+            try:
+                item["verification"] = _json.loads(raw_ver) or {}
+            except Exception:
+                item["verification"] = {}
+        elif raw_ver is None:
+            item["verification"] = {}
+        return item
+
+    def get_industry_target(self, target_id: str) -> dict | None:
+        """One industry target by id (no visibility check: callers gate it)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM industry_targets WHERE target_id=?",
+                (target_id,)).fetchone()
+        return self._industry_target_item(row) if row is not None else None
 
     def save_industry_target(
         self, record: dict, channels: list[dict] | None = None

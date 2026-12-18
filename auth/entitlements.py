@@ -73,10 +73,21 @@ def role_of(user) -> str:
 
 @dataclass(frozen=True)
 class Scope:
-    """What one caller may see. ``unrestricted`` is true only for admins."""
+    """What one caller may see. ``unrestricted`` is true only for admins.
+
+    ``cap`` (with ``category``) is the plan's per-category record limit. When
+    set, the caller's entitlement is a fixed *window*: the first ``cap``
+    records of their pool in a canonical order that no request parameter can
+    change (records assigned to them first, then by record key). Every list,
+    count, search, filter, sort and page, and every per-record read, is
+    confined to that window, so changing the query can never reach record
+    ``cap + 1``.
+    """
     role: str
     tiers: tuple = ()
     user_id: str | None = None
+    category: str | None = None
+    cap: int | None = None
 
     @property
     def unrestricted(self) -> bool:
@@ -86,24 +97,37 @@ class Scope:
     def anonymous(self) -> bool:
         return self.role == ROLE_ANONYMOUS
 
+    def uncapped(self) -> "Scope":
+        """The same pool without the plan window (for 'is there more?')."""
+        return Scope(role=self.role, tiers=self.tiers, user_id=self.user_id)
 
-def scope_for(user) -> Scope:
+
+# Record key column per category (the window's canonical tiebreak order).
+KEY_COLUMNS = {"stations": "identity_key", "djs": "dj_id",
+               "industry_targets": "target_id"}
+
+
+def scope_for(user, category: str | None = None) -> Scope:
+    """The caller's scope; with *category*, signed-in plans are capped.
+
+    Signed-out callers keep the uncapped free-pool teaser (contact-free, and
+    the free pool itself is held to the Starter cap by the vault-release
+    rule). Admins are never capped."""
+    if category is not None and category not in CATEGORIES:
+        raise ValueError(f"unknown category {category!r}")
     role = role_of(user)
     if role == ROLE_ADMIN:
-        return Scope(role=role, tiers=TIERS, user_id=user.get("user_id"))
+        return Scope(role=role, tiers=TIERS, user_id=user.get("user_id"),
+                     category=category)
     user_id = (user or {}).get("user_id") if role != ROLE_ANONYMOUS else None
-    return Scope(role=role, tiers=_ROLE_TIERS[role], user_id=user_id or None)
+    cap = None
+    if category is not None and role != ROLE_ANONYMOUS:
+        cap = visible_limit(user, category)
+    return Scope(role=role, tiers=_ROLE_TIERS[role], user_id=user_id or None,
+                 category=category, cap=cap)
 
 
-def scope_sql(scope: Scope | None, placeholder: str = "?"):
-    """``(sql, params)`` restricting a directory table to *scope*.
-
-    Returns ``None`` when no restriction applies (admin, or no scope given by
-    an internal caller). The clause never evaluates to NULL, so ``NOT (...)``
-    is a correct complement (used for the hidden-record count).
-    """
-    if scope is None or scope.unrestricted:
-        return None
+def _pool_sql(scope: Scope, placeholder: str):
     tier = f"COALESCE(visibility_tier, '{TIER_VAULT}')"
     unassigned = "COALESCE(assigned_user_id, '') = ''"
     if scope.tiers:
@@ -118,6 +142,36 @@ def scope_sql(scope: Scope | None, placeholder: str = "?"):
     else:
         sql = f"({pool})"
     return sql, params
+
+
+def scope_sql(scope: Scope | None, placeholder: str = "?",
+              table: str | None = None):
+    """``(sql, params)`` restricting a directory table to *scope*.
+
+    Returns ``None`` when no restriction applies (admin, or no scope given by
+    an internal caller). The clause never evaluates to NULL, so ``NOT (...)``
+    is a correct complement (used for the hidden-record count).
+
+    A capped scope adds the entitlement window, which needs the physical
+    *table* name (``organizations`` for stations on PostgreSQL). A capped
+    scope without a table raises instead of silently dropping the cap.
+    """
+    if scope is None or scope.unrestricted:
+        return None
+    sql, params = _pool_sql(scope, placeholder)
+    if scope.cap is None:
+        return sql, params
+    if not table or scope.category not in KEY_COLUMNS:
+        raise ValueError("a capped scope needs its category and table")
+    key = KEY_COLUMNS[scope.category]
+    # The window is computed over the caller's whole pool, never over the
+    # request's filters, so filters can only narrow it. Unqualified columns
+    # inside the subquery bind to its own FROM table.
+    window = (
+        f"{key} IN (SELECT {key} FROM {table} WHERE {sql} "
+        "ORDER BY CASE WHEN COALESCE(assigned_user_id, '') = '' "
+        f"THEN 1 ELSE 0 END, {key} LIMIT {int(scope.cap)})")
+    return f"({sql} AND {window})", params + params
 
 
 def record_visible(scope: Scope, tier, assigned_user_id) -> bool:
@@ -137,14 +191,20 @@ def can_view(storage, user, category: str, record_id: str) -> bool:
     """
     if category not in CATEGORIES:
         raise ValueError(f"unknown category {category!r}")
-    scope = scope_for(user)
+    scope = scope_for(user, category)
     if scope.anonymous:
         return False
     visibility = storage.record_visibility(category, record_id)
     if visibility is None:
         return False
     tier, assigned = visibility
-    return record_visible(scope, tier, assigned)
+    if not record_visible(scope, tier, assigned):
+        return False
+    if scope.cap is not None:
+        # In the pool, but also inside the plan window? (A detail read by id
+        # must not reach a record the capped lists never show.)
+        return bool(storage.record_in_scope(category, record_id, scope))
+    return True
 
 
 def visible_limit(user, category: str) -> int | None:

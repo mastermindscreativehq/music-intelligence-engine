@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 
 MIGRATIONS: list[tuple[int, str]] = [
     (1, """
@@ -690,6 +690,22 @@ CREATE TABLE IF NOT EXISTS discovery_requests (
 CREATE INDEX IF NOT EXISTS idx_discovery_requests_user ON discovery_requests(user_id);
 CREATE INDEX IF NOT EXISTS idx_discovery_requests_status ON discovery_requests(status);
 """),
+    # Phase 1: every privileged action leaves an attributable trail.
+    (20, """
+CREATE TABLE IF NOT EXISTS admin_audit_log (
+    audit_id     TEXT PRIMARY KEY,
+    actor_id     TEXT,
+    actor_email  TEXT,
+    action       TEXT NOT NULL,
+    target_type  TEXT,
+    target_id    TEXT,
+    before_state TEXT,
+    after_state  TEXT,
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit_log(created_at);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_action ON admin_audit_log(action);
+"""),
 ]
 
 
@@ -731,9 +747,8 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
         _apply_one_migration(conn, version, sql)
     # Environment-provided admins are applied after DDL because SQLite SQL
     # cannot portably read process environment variables.
-    admins = {"mastermindscreativehq@gmail.com"}
-    import os
-    admins.update(email.strip().lower() for email in os.environ.get("MIE_ADMIN_EMAILS", "").split(",") if email.strip())
+    from auth.admins import bootstrap_admin_emails
+    admins = set(bootstrap_admin_emails())
     if admins:
         marks = ",".join("?" for _ in admins)
         conn.execute(f"UPDATE users SET is_admin=1, plan='label' WHERE LOWER(email) IN ({marks})", tuple(admins))

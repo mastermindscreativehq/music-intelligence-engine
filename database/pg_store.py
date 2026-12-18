@@ -380,12 +380,59 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
         timeouts) are recovered transparently instead of causing a first-
         request 500.
         """
+        with self._lock:
+            if self._in_privileged_transaction():
+                # Mid-transaction: never health-check or silently reconnect.
+                # A reconnect here would run the rest of the operation on a
+                # fresh connection and commit it without the statements
+                # already executed. Errors propagate to
+                # privileged_transaction(), which rolls the whole block back.
+                yield self._conn
+                return
         try:
             with self._lock:
                 self._ensure_connection()
                 yield self._conn
         except Exception:
             self._recover_connection()
+            raise
+
+    @contextmanager
+    def _write_block(self):
+        """One committed unit of work on the shared connection.
+
+        Commits when the block succeeds and rolls back when it raises. The
+        connection stays OPEN either way: psycopg's own ``with conn:`` also
+        closes the connection on exit, which forced a full reconnect
+        (TCP + TLS + session SETs) on the next call after every write, and
+        left an injected connection closed for good.
+
+        Inside ``privileged_transaction()`` it neither commits nor rolls back:
+        the enclosing transaction owns that decision, so a write made through
+        this helper can never commit half of an admin operation.
+
+        Call with ``self._lock`` held (every caller is).
+        """
+        if self._in_privileged_transaction():
+            yield self._conn
+            return
+        conn = self._conn
+        try:
+            yield conn
+        except BaseException:
+            try:
+                conn.rollback()
+            except Exception:
+                # Closing an uncommitted connection discards its work too.
+                self._recover_connection()
+            raise
+        try:
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                self._recover_connection()
             raise
 
     # -- auth persistence hooks (see database.auth_store.AuthStoreMixin) ------
@@ -403,15 +450,37 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
         return [dict(row) for row in rows]
 
     def _auth_write(self, sql, params=()) -> int:
-        with self._guard() as conn:
-            with conn:
-                return conn.execute(sql, params).rowcount
+        with self._guard() as conn, self._write_block():
+            return conn.execute(sql, params).rowcount
 
     def _auth_write_returning(self, sql, params=()):
-        with self._guard() as conn:
-            with conn:
-                row = conn.execute(sql, params).fetchone()
-                return dict(row) if row is not None else None
+        with self._guard() as conn, self._write_block():
+            row = conn.execute(sql, params).fetchone()
+            return dict(row) if row is not None else None
+
+    # -- privileged transactions (see AuthStoreMixin.privileged_transaction) --
+    # psycopg runs with autocommit off, so every statement of the block joins
+    # one server transaction; it is committed once, or rolled back on error.
+
+    def _privileged_tx_begin(self) -> None:
+        self._ensure_connection()
+        # Settle anything an earlier code path left uncommitted, so it is
+        # neither folded into nor undone by this operation.
+        self._conn.commit()
+
+    def _privileged_tx_commit(self) -> None:
+        try:
+            self._conn.commit()
+        except Exception:
+            self._recover_connection()
+            raise
+
+    def _privileged_tx_rollback(self) -> None:
+        try:
+            self._conn.rollback()
+        except Exception:
+            # Closing an uncommitted connection discards its transaction too.
+            self._recover_connection()
 
     # -- ingestion -------------------------------------------------------------
 
@@ -425,7 +494,7 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
                   run_id=report.run_id, count=len(records), source=source)
         with self._lock:
             self._ensure_connection()
-            with self._conn:
+            with self._write_block():
                 cur = self._conn.cursor()
                 cur.execute(
                     "INSERT INTO ingestion_runs(run_id, source, started_at) "
@@ -703,7 +772,7 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
 
         # Entitlement scope (auth.entitlements): part of the BASE clauses, so
         # totals and every excluded-count are scoped to what the caller may see.
-        _vis = scope_sql(visibility, "%s")
+        _vis = scope_sql(visibility, "%s", "organizations")
         if _vis is not None:
             clauses.append(_vis[0])
             params.extend(_vis[1])
@@ -884,7 +953,7 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
         dict_records = [r for r in records if isinstance(r, dict)]
         with self._lock:
             self._ensure_connection()
-            with self._conn:
+            with self._write_block():
                 cur = self._conn.cursor()
                 cur.execute(
                     "INSERT INTO verification_runs(run_id, started_at, "
@@ -1142,7 +1211,7 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
         now = utc_now_iso()
         with self._lock:
             self._ensure_connection()
-            with self._conn:
+            with self._write_block():
                 cur = self._conn.cursor()
                 cur.execute("SELECT * FROM tracks WHERE track_id=%s",
                             (track["track_id"],))
@@ -1236,14 +1305,15 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
         """
         with self._lock:
             self._ensure_connection()
-            cur = self._conn.cursor()
-            cur.execute("DELETE FROM tracks WHERE track_id=%s", (track_id,))
+            with self._write_block():
+                cur = self._conn.cursor()
+                cur.execute("DELETE FROM tracks WHERE track_id=%s", (track_id,))
         return track_id if cur.rowcount else None
 
     def record_link_check(self, identity_key: str, entry: dict) -> None:
         with self._lock:
             self._ensure_connection()
-            with self._conn:
+            with self._write_block():
                 cur = self._conn.cursor()
                 cur.execute(
                     "INSERT INTO submission_link_checks(identity_key, url, "
@@ -1309,7 +1379,7 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
         now = utc_now_iso()
         with self._lock:
             self._ensure_connection()
-            with self._conn:
+            with self._write_block():
                 cur = self._conn.cursor()
                 cur.execute(
                     "SELECT * FROM outreach_messages "
@@ -1442,7 +1512,7 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
                                 attempt: dict) -> None:
         with self._lock:
             self._ensure_connection()
-            with self._conn:
+            with self._write_block():
                 cur = self._conn.cursor()
                 cur.execute(
                     "INSERT INTO outreach_attempts(outreach_id, event, "
@@ -1456,7 +1526,7 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
                             at: str | None = None) -> None:
         with self._lock:
             self._ensure_connection()
-            with self._conn:
+            with self._write_block():
                 cur = self._conn.cursor()
                 cur.execute(
                     "UPDATE outreach_messages SET status=%s, updated_at=%s "
@@ -1487,10 +1557,11 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
         """
         with self._lock:
             self._ensure_connection()
-            cur = self._conn.cursor()
-            cur.execute(
-                "DELETE FROM outreach_messages WHERE outreach_id=%s",
-                (outreach_id,))
+            with self._write_block():
+                cur = self._conn.cursor()
+                cur.execute(
+                    "DELETE FROM outreach_messages WHERE outreach_id=%s",
+                    (outreach_id,))
         return outreach_id if cur.rowcount else None
 
     # -- Phase 4: DJ intelligence ---------------------------------------------
@@ -1572,7 +1643,7 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
 
         # Entitlement scope (auth.entitlements): part of the BASE clauses, so
         # totals and every excluded-count are scoped to what the caller may see.
-        _vis = scope_sql(visibility, "%s")
+        _vis = scope_sql(visibility, "%s", "djs")
         if _vis is not None:
             clauses.append(_vis[0])
             params.extend(_vis[1])
@@ -1753,13 +1824,16 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
     def list_industry_targets(
         self, *, category: str | None = None, country: str | None = None,
         limit: int = 100, offset: int = 0, visibility=None,
+        q: str | None = None, genre: str | None = None,
+        platform: str | None = None, state_or_region: str | None = None,
+        has_contact: bool | None = None,
     ) -> tuple[list[dict], int]:
         clauses: list[str] = []
         params: list[object] = []
 
         # Entitlement scope (auth.entitlements): part of the BASE clauses, so
         # totals and every excluded-count are scoped to what the caller may see.
-        _vis = scope_sql(visibility, "%s")
+        _vis = scope_sql(visibility, "%s", "industry_targets")
         if _vis is not None:
             clauses.append(_vis[0])
             params.extend(_vis[1])
@@ -1769,6 +1843,12 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
         if country:
             clauses.append("UPPER(COALESCE(country, '')) = %s")
             params.append(country.strip().upper())
+        from database.target_filters import industry_target_clauses
+        extra, extra_params = industry_target_clauses(
+            "%s", q=q, genre=genre, platform=platform,
+            state_or_region=state_or_region, has_contact=has_contact)
+        clauses += extra
+        params += extra_params
         where_sql = " WHERE " + " AND ".join(clauses) if clauses else ""
         with self._guard() as conn:
             cur = conn.cursor()
@@ -1783,6 +1863,15 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
             items = [_industry_target_from_row(row) for row in cur.fetchall()]
         return items, total
 
+    def get_industry_target(self, target_id: str) -> dict | None:
+        """One industry target by id (no visibility check: callers gate it)."""
+        with self._guard() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT * FROM industry_targets WHERE target_id=%s",
+                        (target_id,))
+            row = cur.fetchone()
+        return _industry_target_from_row(row) if row is not None else None
+
     def save_industry_target(
         self, record: dict, channels: list[dict] | None = None
     ) -> None:
@@ -1792,68 +1881,70 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
         target_id = record["target_id"]
         with self._lock:
             self._ensure_connection()
-            cur = self._conn.cursor()
-            cur.execute(
-                "SELECT first_stored_at FROM industry_targets "
-                "WHERE target_id=%s", (target_id,))
-            existing = cur.fetchone()
-            first_stored = existing["first_stored_at"] if existing else now
-            cur.execute(
-                """
-                INSERT INTO industry_targets(
-                    target_id, category, name, role, organization, platform,
-                    country, state_or_region, city, genres, formats,
-                    source_urls, verification, discovered_at,
-                    last_observed_at, first_stored_at, last_stored_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s,
-                        %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb,
-                        %s, %s, %s, %s)
-                ON CONFLICT(target_id) DO UPDATE SET
-                    category=EXCLUDED.category, name=EXCLUDED.name,
-                    role=EXCLUDED.role, organization=EXCLUDED.organization,
-                    platform=EXCLUDED.platform, country=EXCLUDED.country,
-                    state_or_region=EXCLUDED.state_or_region,
-                    city=EXCLUDED.city, genres=EXCLUDED.genres,
-                    formats=EXCLUDED.formats, source_urls=EXCLUDED.source_urls,
-                    verification=EXCLUDED.verification,
-                    discovered_at=EXCLUDED.discovered_at,
-                    last_observed_at=EXCLUDED.last_observed_at,
-                    first_stored_at=EXCLUDED.first_stored_at,
-                    last_stored_at=EXCLUDED.last_stored_at
-                """,
-                (target_id, record["category"], record["name"],
-                 record.get("role"), record.get("organization"),
-                 record.get("platform"),
-                 (record.get("country") or "US").strip().upper(),
-                 record.get("state_or_region"), record.get("city"),
-                 _dumps(record.get("genres") or []),
-                 _dumps(record.get("formats") or []),
-                 _dumps(record.get("source_urls") or []),
-                 _dumps(record.get("verification") or {}),
-                 record.get("discovered_at") or now,
-                 record.get("last_observed_at") or now,
-                 first_stored, str(record.get("last_stored_at") or now)))
-            cur.execute(
-                "DELETE FROM industry_target_channels WHERE target_id=%s",
-                (target_id,))
-            for channel in channels:
-                value = (channel.get("value") or "").strip()
-                source_url = (channel.get("source_url") or "").strip()
-                if not value or not source_url:
-                    continue
+            with self._write_block():
+                cur = self._conn.cursor()
                 cur.execute(
-                    "INSERT INTO industry_target_channels(" 
-                    "target_id, channel, value, source_url, verified_at) "
-                    "VALUES (%s, %s, %s, %s, %s)",
-                    (target_id, channel.get("channel"), value, source_url,
-                     channel.get("verified_at")))
+                    "SELECT first_stored_at FROM industry_targets "
+                    "WHERE target_id=%s", (target_id,))
+                existing = cur.fetchone()
+                first_stored = existing["first_stored_at"] if existing else now
+                cur.execute(
+                    """
+                    INSERT INTO industry_targets(
+                        target_id, category, name, role, organization, platform,
+                        country, state_or_region, city, genres, formats,
+                        source_urls, verification, discovered_at,
+                        last_observed_at, first_stored_at, last_stored_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s,
+                            %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb,
+                            %s, %s, %s, %s)
+                    ON CONFLICT(target_id) DO UPDATE SET
+                        category=EXCLUDED.category, name=EXCLUDED.name,
+                        role=EXCLUDED.role, organization=EXCLUDED.organization,
+                        platform=EXCLUDED.platform, country=EXCLUDED.country,
+                        state_or_region=EXCLUDED.state_or_region,
+                        city=EXCLUDED.city, genres=EXCLUDED.genres,
+                        formats=EXCLUDED.formats, source_urls=EXCLUDED.source_urls,
+                        verification=EXCLUDED.verification,
+                        discovered_at=EXCLUDED.discovered_at,
+                        last_observed_at=EXCLUDED.last_observed_at,
+                        first_stored_at=EXCLUDED.first_stored_at,
+                        last_stored_at=EXCLUDED.last_stored_at
+                    """,
+                    (target_id, record["category"], record["name"],
+                     record.get("role"), record.get("organization"),
+                     record.get("platform"),
+                     (record.get("country") or "US").strip().upper(),
+                     record.get("state_or_region"), record.get("city"),
+                     _dumps(record.get("genres") or []),
+                     _dumps(record.get("formats") or []),
+                     _dumps(record.get("source_urls") or []),
+                     _dumps(record.get("verification") or {}),
+                     record.get("discovered_at") or now,
+                     record.get("last_observed_at") or now,
+                     first_stored, str(record.get("last_stored_at") or now)))
+                cur.execute(
+                    "DELETE FROM industry_target_channels WHERE target_id=%s",
+                    (target_id,))
+                for channel in channels:
+                    value = (channel.get("value") or "").strip()
+                    source_url = (channel.get("source_url") or "").strip()
+                    if not value or not source_url:
+                        continue
+                    cur.execute(
+                        "INSERT INTO industry_target_channels(" 
+                        "target_id, channel, value, source_url, verified_at) "
+                        "VALUES (%s, %s, %s, %s, %s)",
+                        (target_id, channel.get("channel"), value, source_url,
+                         channel.get("verified_at")))
 
     def delete_industry_target(self, target_id: str) -> str | None:
         with self._lock:
             self._ensure_connection()
-            cur = self._conn.cursor()
-            cur.execute(
-                "DELETE FROM industry_targets WHERE target_id=%s", (target_id,))
+            with self._write_block():
+                cur = self._conn.cursor()
+                cur.execute(
+                    "DELETE FROM industry_targets WHERE target_id=%s", (target_id,))
         return target_id if cur.rowcount else None
 
     def get_dj_channels(self, dj_id: str) -> list[dict]:
@@ -1884,67 +1975,69 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
         channels = channels or []
         with self._lock:
             self._ensure_connection()
-            cur = self._conn.cursor()
-            cur.execute(
-                "SELECT first_stored_at FROM djs WHERE dj_id=%s",
-                (record["dj_id"],))
-            existing = cur.fetchone()
-            first_stored = existing["first_stored_at"] if existing else now
-            cur.execute(
-                """
-                INSERT INTO djs(
-                    dj_id, name, stage_name, role, program, station_key,
-                    station_name, platform, country, state_or_region, city,
-                    genres, formats, source_urls, verification,
-                    discovered_at, last_observed_at,
-                    first_stored_at, last_stored_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                        %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb,
-                        %s, %s, %s, %s)
-                ON CONFLICT(dj_id) DO UPDATE SET
-                    name=EXCLUDED.name, stage_name=EXCLUDED.stage_name,
-                    role=EXCLUDED.role, program=EXCLUDED.program,
-                    station_key=EXCLUDED.station_key,
-                    station_name=EXCLUDED.station_name,
-                    platform=EXCLUDED.platform, country=EXCLUDED.country,
-                    state_or_region=EXCLUDED.state_or_region,
-                    city=EXCLUDED.city, genres=EXCLUDED.genres,
-                    formats=EXCLUDED.formats,
-                    source_urls=EXCLUDED.source_urls,
-                    verification=EXCLUDED.verification,
-                    discovered_at=EXCLUDED.discovered_at,
-                    last_observed_at=EXCLUDED.last_observed_at,
-                    first_stored_at=EXCLUDED.first_stored_at,
-                    last_stored_at=EXCLUDED.last_stored_at
-                """,
-                (record["dj_id"], record.get("name"),
-                 record.get("stage_name"), record.get("role"),
-                 record.get("program"), record.get("station_key"),
-                 record.get("station_name"), record.get("platform"),
-                 record.get("country"), record.get("state_or_region"),
-                 record.get("city"), _dumps(record.get("genres") or []),
-                 _dumps(record.get("formats") or []),
-                 _dumps(record.get("source_urls") or []),
-                 _dumps(record.get("verification")),
-                 record.get("discovered_at") or now,
-                 record.get("last_observed_at") or now,
-                 first_stored, str(record.get("last_stored_at") or now)))
-            cur.execute(
-                "DELETE FROM dj_channels WHERE dj_id=%s",
-                (record["dj_id"],))
-            for ch in channels:
+            with self._write_block():
+                cur = self._conn.cursor()
                 cur.execute(
-                    "INSERT INTO dj_channels(dj_id, channel, value, "
-                    "source_url, verified_at) VALUES (%s, %s, %s, %s, %s)",
-                    (record["dj_id"], ch.get("channel"),
-                     ch.get("value"), ch.get("source_url"),
-                     ch.get("verified_at")))
+                    "SELECT first_stored_at FROM djs WHERE dj_id=%s",
+                    (record["dj_id"],))
+                existing = cur.fetchone()
+                first_stored = existing["first_stored_at"] if existing else now
+                cur.execute(
+                    """
+                    INSERT INTO djs(
+                        dj_id, name, stage_name, role, program, station_key,
+                        station_name, platform, country, state_or_region, city,
+                        genres, formats, source_urls, verification,
+                        discovered_at, last_observed_at,
+                        first_stored_at, last_stored_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                            %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb,
+                            %s, %s, %s, %s)
+                    ON CONFLICT(dj_id) DO UPDATE SET
+                        name=EXCLUDED.name, stage_name=EXCLUDED.stage_name,
+                        role=EXCLUDED.role, program=EXCLUDED.program,
+                        station_key=EXCLUDED.station_key,
+                        station_name=EXCLUDED.station_name,
+                        platform=EXCLUDED.platform, country=EXCLUDED.country,
+                        state_or_region=EXCLUDED.state_or_region,
+                        city=EXCLUDED.city, genres=EXCLUDED.genres,
+                        formats=EXCLUDED.formats,
+                        source_urls=EXCLUDED.source_urls,
+                        verification=EXCLUDED.verification,
+                        discovered_at=EXCLUDED.discovered_at,
+                        last_observed_at=EXCLUDED.last_observed_at,
+                        first_stored_at=EXCLUDED.first_stored_at,
+                        last_stored_at=EXCLUDED.last_stored_at
+                    """,
+                    (record["dj_id"], record.get("name"),
+                     record.get("stage_name"), record.get("role"),
+                     record.get("program"), record.get("station_key"),
+                     record.get("station_name"), record.get("platform"),
+                     record.get("country"), record.get("state_or_region"),
+                     record.get("city"), _dumps(record.get("genres") or []),
+                     _dumps(record.get("formats") or []),
+                     _dumps(record.get("source_urls") or []),
+                     _dumps(record.get("verification")),
+                     record.get("discovered_at") or now,
+                     record.get("last_observed_at") or now,
+                     first_stored, str(record.get("last_stored_at") or now)))
+                cur.execute(
+                    "DELETE FROM dj_channels WHERE dj_id=%s",
+                    (record["dj_id"],))
+                for ch in channels:
+                    cur.execute(
+                        "INSERT INTO dj_channels(dj_id, channel, value, "
+                        "source_url, verified_at) VALUES (%s, %s, %s, %s, %s)",
+                        (record["dj_id"], ch.get("channel"),
+                         ch.get("value"), ch.get("source_url"),
+                         ch.get("verified_at")))
 
     def delete_dj(self, dj_id: str) -> str | None:
         with self._lock:
             self._ensure_connection()
-            cur = self._conn.cursor()
-            cur.execute("DELETE FROM djs WHERE dj_id=%s", (dj_id,))
+            with self._write_block():
+                cur = self._conn.cursor()
+                cur.execute("DELETE FROM djs WHERE dj_id=%s", (dj_id,))
         return dj_id if cur.rowcount else None
 
     def update_dj_verification(self, dj_id: str, verification: dict) -> bool:

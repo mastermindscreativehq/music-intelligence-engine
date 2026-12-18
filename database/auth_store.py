@@ -21,6 +21,32 @@ Rows are returned as plain dicts on both backends (SQLite via
 
 from __future__ import annotations
 
+import hashlib
+import threading
+from contextlib import contextmanager
+
+#: Prefix of a stored session-token digest. Bearer tokens are 64 hex
+#: characters (auth.service.AuthService.create_session) and never contain
+#: ``:``, so a stored value is always distinguishable from a token.
+SESSION_DIGEST_PREFIX = "sha256:"
+
+
+def session_token_digest(token: str) -> str:
+    """What ``user_sessions.session_token`` stores for a bearer *token*.
+
+    A token is 256 bits of randomness, so an unsalted SHA-256 is enough: a
+    leaked table yields digests that cannot be turned back into usable
+    tokens, and a digest presented as a token is refused (see
+    :meth:`AuthStoreMixin.auth_get_active_session`).
+    """
+    return SESSION_DIGEST_PREFIX + hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _is_bearer_shaped(token) -> bool:
+    """A value that may be a real bearer token: non-empty and never a digest."""
+    return (isinstance(token, str) and bool(token)
+            and not token.startswith(SESSION_DIGEST_PREFIX))
+
 
 class AuthStoreMixin:
     """Backend-agnostic auth persistence; mixed into both storage backends.
@@ -47,31 +73,88 @@ class AuthStoreMixin:
         return [dict(row) for row in rows]
 
     def _auth_write(self, sql, params=()) -> int:
-        with self._lock, self._conn:
-            cur = self._conn.execute(sql, params)
-            return cur.rowcount
+        with self._lock:
+            if self._in_privileged_transaction():
+                return self._conn.execute(sql, params).rowcount
+            with self._conn:
+                return self._conn.execute(sql, params).rowcount
 
     def _auth_write_returning(self, sql, params=()):
-        with self._lock, self._conn:
-            row = self._conn.execute(sql, params).fetchone()
+        with self._lock:
+            if self._in_privileged_transaction():
+                row = self._conn.execute(sql, params).fetchone()
+            else:
+                with self._conn:
+                    row = self._conn.execute(sql, params).fetchone()
         return dict(row) if row is not None else None
+
+    # -- privileged transactions ---------------------------------------------
+    #
+    # A privileged (admin) operation and its admin_audit_log row must commit
+    # together or not at all. Inside ``privileged_transaction()`` every
+    # ``_auth_*`` write runs on the shared connection WITHOUT committing; the
+    # block commits once at the end and rolls everything back on any error,
+    # including a failed audit insert. The coarse lock is held for the whole
+    # block, so no other thread's statement can interleave with it.
+    #
+    # Only ``_auth_*``-based storage methods may run inside the block: methods
+    # that commit on their own (``with self._conn`` in SQLite) would end the
+    # transaction early. The admin operations in ``backend.admin_ops`` use only
+    # those methods, and tests/test_phase1_risk_fixes.py proves the rollback.
+
+    def _in_privileged_transaction(self) -> bool:
+        return getattr(self, "_privileged_tx_owner", None) == threading.get_ident()
+
+    @contextmanager
+    def privileged_transaction(self):
+        """Run a block as ONE database transaction (nested calls join it)."""
+        with self._lock:
+            if self._in_privileged_transaction():
+                yield self
+                return
+            self._privileged_tx_begin()
+            self._privileged_tx_owner = threading.get_ident()
+            try:
+                yield self
+            except BaseException:
+                self._privileged_tx_owner = None
+                self._privileged_tx_rollback()
+                raise
+            self._privileged_tx_owner = None
+            self._privileged_tx_commit()
+
+    # SQLite implementation (PostgreSQL overrides these three hooks).
+    def _privileged_tx_begin(self) -> None:
+        if self._conn.in_transaction:
+            # Work another code path left uncommitted is not part of this
+            # operation: settle it first so the rollback below cannot undo it.
+            self._conn.commit()
+        self._conn.execute("BEGIN")
+
+    def _privileged_tx_commit(self) -> None:
+        self._conn.commit()
+
+    def _privileged_tx_rollback(self) -> None:
+        self._conn.rollback()
 
     # -- users ---------------------------------------------------------------
 
     def auth_save_user(self, user: dict) -> None:
-        """Insert the operator row, ignoring an existing email (idempotent)."""
+        """Insert the operator row, ignoring an existing email (idempotent).
+
+        Bootstrap admins (``auth.admins``, from ``MIE_ADMIN_EMAILS``) start as
+        admins on the Label plan; everyone else starts on Starter (``free``)."""
+        from auth.admins import is_bootstrap_admin
         ph = self._AUTH_PLACEHOLDER
+        admin = is_bootstrap_admin(user["email"])
         self._auth_write(
             "INSERT INTO users "
             "(user_id, email, name, created_at, updated_at, is_admin, plan) "
-            f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, "
-            f"CASE WHEN LOWER({ph}) = 'mastermindscreativehq@gmail.com' "
-            f"THEN 1 ELSE 0 END, CASE WHEN LOWER({ph}) = "
-            "'mastermindscreativehq@gmail.com' THEN 'label' ELSE 'free' END) "
+            f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}) "
             "ON CONFLICT DO NOTHING",
             (user["user_id"], user["email"], user.get("name"),
-             user["created_at"], user["updated_at"], user["email"],
-             user["email"]),
+             user["created_at"], user["updated_at"],
+             bool(admin), "label" if admin else "free"),
         )
 
     def auth_get_user_by_email(self, email: str):
@@ -94,32 +177,86 @@ class AuthStoreMixin:
     # -- sessions ------------------------------------------------------------
 
     def auth_create_session(self, session: dict) -> None:
+        """Store a new session under the DIGEST of its token, never the token."""
         ph = self._AUTH_PLACEHOLDER
         self._auth_write(
             "INSERT INTO user_sessions "
             "(session_token, user_id, created_at, expires_at) "
             f"VALUES ({ph}, {ph}, {ph}, {ph})",
-            (session["session_token"], session["user_id"],
+            (session_token_digest(session["session_token"]), session["user_id"],
              session["created_at"], session["expires_at"]),
         )
 
     def auth_get_active_session(self, token: str, now: str):
-        """Return the session only while unrevoked and unexpired."""
+        """Return the session only while unrevoked and unexpired.
+
+        Sessions are stored by token digest. Rows written before digests were
+        introduced still hold the raw token: such a row is accepted (so no
+        signed-in user is logged out by the upgrade) and is converted to its
+        digest on that first use. A value that looks like a digest is never
+        accepted as a token, so a leaked digest cannot be replayed.
+        """
+        if not _is_bearer_shaped(token):
+            return None
         ph = self._AUTH_PLACEHOLDER
-        return self._auth_read_one(
-            "SELECT * FROM user_sessions "
-            f"WHERE session_token={ph} "
-            f"AND revoked_at IS NULL AND expires_at > {ph}",
-            (token, now),
-        )
+        active = f"AND revoked_at IS NULL AND expires_at > {ph}"
+        digest = session_token_digest(token)
+        row = self._auth_read_one(
+            f"SELECT * FROM user_sessions WHERE session_token={ph} {active}",
+            (digest, now))
+        if row is not None:
+            return row
+        legacy = self._auth_read_one(
+            f"SELECT * FROM user_sessions WHERE session_token={ph} {active}",
+            (token, now))
+        if legacy is None:
+            return None
+        # Upgrade in place. Another request may already have done it; then
+        # this matches no row, which is fine.
+        self._auth_write(
+            f"UPDATE user_sessions SET session_token={ph} WHERE session_token={ph}",
+            (digest, token))
+        legacy["session_token"] = digest
+        return legacy
 
     def auth_revoke_session(self, token: str, revoked_at: str) -> int:
+        """Revoke the session for *token* (stored by digest, or legacy raw)."""
+        if not _is_bearer_shaped(token):
+            return 0
         ph = self._AUTH_PLACEHOLDER
         return self._auth_write(
             f"UPDATE user_sessions SET revoked_at={ph} "
-            f"WHERE session_token={ph}",
-            (revoked_at, token),
+            f"WHERE session_token IN ({ph}, {ph})",
+            (revoked_at, session_token_digest(token), token),
         )
+
+    def auth_count_legacy_sessions(self) -> int:
+        """How many rows still hold a raw token (no values are returned)."""
+        ph = self._AUTH_PLACEHOLDER
+        row = self._auth_read_one(
+            f"SELECT COUNT(*) AS n FROM user_sessions WHERE session_token NOT LIKE {ph}",
+            (SESSION_DIGEST_PREFIX + "%",))
+        return int(row["n"]) if row else 0
+
+    def auth_hash_legacy_sessions(self) -> int:
+        """Replace every raw stored token with its digest, in one transaction.
+
+        Existing sessions keep working (a token is looked up by its digest).
+        Returns the number of rows converted; no token is returned or logged.
+        Operator-run only (scripts/hash_legacy_sessions.py), never automatic.
+        """
+        ph = self._AUTH_PLACEHOLDER
+        converted = 0
+        with self.privileged_transaction():
+            rows = self._auth_read_all(
+                f"SELECT session_token FROM user_sessions WHERE session_token NOT LIKE {ph}",
+                (SESSION_DIGEST_PREFIX + "%",))
+            for row in rows:
+                raw = row["session_token"]
+                converted += self._auth_write(
+                    f"UPDATE user_sessions SET session_token={ph} WHERE session_token={ph}",
+                    (session_token_digest(raw), raw))
+        return converted
 
     # -- OAuth CSRF state ----------------------------------------------------
 

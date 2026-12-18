@@ -101,7 +101,8 @@ from outreach.providers import provider_descriptors
 from djs import service as dj_service
 
 from auth import entitlements
-from backend import entitled_reads
+from backend import admin_ops, entitled_reads
+from billing.plans import plan_report
 
 MAX_LIMIT = 200
 DEFAULT_LIMIT = 50
@@ -111,7 +112,8 @@ DEFAULT_LIMIT = 50
 # are shared with every server layer via ``backend.routes.console_origins`` so
 # the FastAPI app, the reference server and the operator webapp agree.
 from backend.routes import (  # noqa: E402
-    automation_auth_ok, console_origins, redeem_auth_handoff)
+    IndustryTargetNotFound, automation_auth_ok, console_origins,
+    redeem_auth_handoff)
 
 _AUTOMATION_401_MESSAGE = (
     "an Authorization: Bearer token matching MIE_AUTOMATION_TOKEN "
@@ -264,6 +266,10 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
     async def _dj_not_found(request: Request, exc: DjNotFound):
         return _json(404, error_body("dj_not_found", str(exc)))
 
+    @app.exception_handler(IndustryTargetNotFound)
+    async def _target_not_found(request: Request, exc: IndustryTargetNotFound):
+        return _json(404, error_body("industry_target_not_found", str(exc)))
+
     async def _bad_value(request: Request, exc: Exception):
         # mirrors the stdlib dispatcher's contract-failure mapping
         # (e.g. submissions.service rejects unknown track statuses here);
@@ -350,6 +356,13 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
     async def _forbidden(request: Request, exc: PermissionError):
         return _json(403, error_body("forbidden", str(exc)))
 
+    @app.exception_handler(admin_ops.OpError)
+    async def _op_error(request: Request, exc: admin_ops.OpError):
+        body = error_body(exc.code, str(exc))
+        if exc.details is not None:
+            body["error"]["details"] = exc.details
+        return _json(exc.status, body)
+
     @app.post("/api/v1/auth/handoff")
     async def auth_handoff(request: Request):
         # Redeem the single-use code from the Google callback (see routes).
@@ -381,7 +394,7 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
         account = gp.connected_account(user["user_id"])
         return success_body({
             "user": {"user_id": user["user_id"], "email": user["email"],
-                     "name": user.get("name"), "is_admin": bool(user.get("is_admin")),
+                     "name": user.get("name"), "is_admin": entitlements.is_admin(user),
                      "plan": user.get("plan", "free"),
                      "station_limit": user.get("station_limit", 100),
                      "dj_limit": user.get("dj_limit", 100),
@@ -514,24 +527,10 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
 
     @app.get("/api/v1/plan")
     def plan(request: Request):
-        # Truthful entitlement report. This deployment ships NO billing and
-        # NO paid tiers, so every signed-in operator has full access and
-        # there is no upgrade to purchase. Nothing is invented.
-        user = _get_current_user(request)
-        return success_body({
-            "plan": {
-                "id": "full",
-                "name": "Full access",
-                "billing_configured": False,
-                "upgrade_available": False,
-                "note": (
-                    "This deployment has no billing or paid tiers configured. "
-                    "Every feature is available to signed-in operators; there "
-                    "is no upgrade to purchase."
-                ),
-            },
-            "signed_in": user is not None,
-        })
+        # Truthful entitlement report (billing.plans.plan_report): the
+        # caller's real plan, limits and pool usage from the database, the
+        # plan catalog, and whether online billing exists (it does not yet).
+        return success_body(plan_report(storage, _get_current_user(request)))
 
     @app.get("/api/v1/email-providers")
     def email_providers(request: Request):
@@ -551,12 +550,19 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
             limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
             offset: int = Query(0, ge=0),
             category: str | None = None,
-            country: str | None = None):
+            country: str | None = None,
+            q: str | None = None,
+            genre: str | None = None,
+            platform: str | None = None,
+            state_or_region: str | None = None,
+            has_contact: bool | None = None):
         # Entitlement-scoped (auth.entitlements): signed-out callers get the
         # contact-free free-pool teaser, signed-in callers their plan pool.
         return success_body(entitled_reads.industry_targets_page(
             storage, _get_current_user(request), limit=limit, offset=offset,
-            category=category, country=country))
+            category=category, country=country, q=q, genre=genre,
+            platform=platform, state_or_region=state_or_region,
+            has_contact=has_contact))
 
 
     @app.get("/api/v1/health")
@@ -846,7 +852,10 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
             has_contact=has_contact,
             has_route=has_route,
             outreach_status=outreach_status, sort=sort_by,
-            order=order_by, visibility=entitlements.scope_for(user))
+            order=order_by,
+            # Plan window included: opportunities never reach stations the
+            # caller's capped station list cannot show.
+            visibility=entitlements.scope_for(user, "stations"))
         return success_body(payload)
 
     @app.get("/api/v1/stations/{key}/submission")
@@ -1160,59 +1169,81 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
     async def create_discovery_request(request: Request):
         user = _require_session(request)
         payload = await _json_request(request)
-        category = str(payload.get("category") or "").strip()
-        if not category:
-            return _json(400, error_body("bad_request", "category is required"))
-        return _json(201, success_body(storage.create_discovery_request(user, {
-            "category": category, "genre": payload.get("genre"),
-            "region": payload.get("region"), "notes": payload.get("notes")})))
+        return _json(201, success_body(
+            admin_ops.create_request(storage, user, payload)))
 
     @app.get("/api/v1/discovery-requests")
     def list_discovery_requests(request: Request):
-        return success_body({"requests": storage.list_discovery_requests(_require_session(request))})
+        # Admins see every request; anyone else only their own.
+        return success_body(admin_ops.list_requests(
+            storage, _require_session(request), dict(request.query_params)))
 
     @app.patch("/api/v1/discovery-requests/{request_id}")
     async def update_discovery_request(request_id: str, request: Request):
-        _require_admin(request)
+        actor = _require_admin(request)
         payload = await _json_request(request)
-        if payload.get("status") not in (None, "approved", "fulfilled", "declined"):
-            return _json(400, error_body("bad_request", "invalid request status"))
-        row = storage.update_discovery_request(request_id, payload)
-        if not row:
-            return _json(404, error_body("request_not_found", "unknown discovery request"))
-        return success_body(row)
+        return success_body(admin_ops.update_request(
+            storage, actor, request_id, payload))
+
+    @app.post("/api/v1/discovery-requests/{request_id}/fulfil")
+    async def fulfil_discovery_request(request_id: str, request: Request):
+        actor = _require_admin(request)
+        payload = await _json_request(request)
+        return success_body(admin_ops.fulfil_request(
+            storage, actor, request_id, payload))
 
     @app.get("/api/v1/admin/users")
     def admin_users(request: Request):
         _require_admin(request)
-        return success_body({"users": storage.vault_users()})
+        return success_body(admin_ops.list_users(
+            storage, dict(request.query_params)))
 
     @app.patch("/api/v1/admin/users/{user_id}")
     async def admin_update_user(user_id: str, request: Request):
-        _require_admin(request)
+        actor = _require_admin(request)
         payload = await _json_request(request)
-        if payload.get("plan") not in (None, "free", "pro", "label"):
-            return _json(400, error_body("bad_request", "plan must be free, pro, or label"))
-        for key in ("station_limit", "dj_limit", "industry_target_limit"):
-            if key in payload and (not isinstance(payload[key], int) or payload[key] < 0):
-                return _json(400, error_body("bad_request", f"{key} must be a non-negative integer"))
-        return success_body({"user": storage.vault_update_user(user_id, payload)})
+        return success_body(admin_ops.update_user(
+            storage, actor, user_id, payload))
+
+    @app.get("/api/v1/admin/vault")
+    def admin_vault(request: Request):
+        _require_admin(request)
+        return success_body(admin_ops.vault_browse(
+            storage, dict(request.query_params)))
 
     @app.post("/api/v1/admin/vault/release")
     async def admin_vault_release(request: Request):
-        _require_admin(request)
+        actor = _require_admin(request)
         payload = await _json_request(request)
-        category = payload.get("category")
-        target_ids = payload.get("target_ids")
-        tier = payload.get("visibility_tier")
-        if category not in ("stations", "djs", "industry_targets") or not isinstance(target_ids, list) or not target_ids:
-            return _json(400, error_body("bad_request", "category and target_ids are required"))
-        if tier not in (None, "vault_only", "free_pool", "pro_pool"):
-            return _json(400, error_body("bad_request", "invalid visibility tier"))
-        if tier == "free_pool" and len(target_ids) > 100 and not payload.get("force"):
-            return _json(409, error_body("starter_cap_exceeded", "free_pool release exceeds the 100-record starter cap; set force=true"))
-        count = storage.vault_release(category, target_ids, tier, payload.get("assigned_user_id"))
-        return success_body({"updated": count, "category": category, "target_ids": target_ids})
+        return success_body(admin_ops.vault_release(storage, actor, payload))
+
+    @app.get("/api/v1/admin/audit")
+    def admin_audit(request: Request):
+        _require_admin(request)
+        return success_body(admin_ops.audit_log(
+            storage, dict(request.query_params)))
+
+    # Admin-session discovery launcher: the same validated job envelope and
+    # the same scheduler (which reserves the shared SerpAPI spend budget)
+    # as the automation endpoint, but authorised by an admin session, so a
+    # person launches it and the audit log names them.
+    @app.post("/api/v1/admin/discovery/jobs")
+    async def admin_launch_discovery(request: Request):
+        actor = _require_admin(request)
+        payload = await _json_request(request)
+        return _json(202, success_body(admin_ops.launch_discovery(
+            storage, actor, payload, scheduler.submit)))
+
+    @app.get("/api/v1/admin/discovery/jobs")
+    def admin_list_discovery_jobs(request: Request):
+        _require_admin(request)
+        return success_body(admin_ops.list_jobs(
+            storage, dict(request.query_params)))
+
+    @app.get("/api/v1/admin/discovery/jobs/{run_id}")
+    def admin_get_discovery_job(run_id: str, request: Request):
+        _require_admin(request)
+        return success_body(admin_ops.get_job(storage, run_id))
 
     @app.get("/api/v1/discovery/jobs/{run_id}")
     def get_discovery_job(run_id: str, request: Request):
@@ -1250,11 +1281,45 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
     def delete_dj(dj_id: str, request: Request):
         # DJ records are shared directory data: deleting one is admin-only
         # (401 signed out, 403 for every non-admin plan).
-        _require_admin(request)
-        if dj_service.dj_detail(storage, dj_id) is None:
+        actor = _require_admin(request)
+        before = dj_service.dj_detail(storage, dj_id)
+        if before is None:
             raise DjNotFound(f"unknown dj {dj_id!r}")
-        storage.delete_dj(dj_id)
+        # Delete and audit row commit together (admin_ops.delete_record).
+        admin_ops.delete_record(storage, actor, "djs", dj_id, before)
         return success_body({"dj_id": dj_id})
+
+    # Industry-target records (parity with the stdlib dispatcher, which has
+    # served these since Phase 0; production previously 404'd on them).
+    def _visible_target(request: Request, target_id: str, *, admin=False):
+        user = _require_admin(request) if admin else _require_session(request)
+        target = entitled_reads.scoped_industry_target(storage, user, target_id)
+        if target is None:
+            raise IndustryTargetNotFound(f"unknown industry target {target_id!r}")
+        return user, target
+
+    @app.get("/api/v1/industry-targets/{target_id}/channels")
+    def get_industry_target_channels(target_id: str, request: Request):
+        _visible_target(request, target_id)
+        channels = storage.get_industry_target_channels(target_id)
+        return success_body({"target_id": target_id, "channels": channels,
+                             "total": len(channels)})
+
+    @app.get("/api/v1/industry-targets/{target_id}")
+    def get_industry_target(target_id: str, request: Request):
+        _user, target = _visible_target(request, target_id)
+        channels = storage.get_industry_target_channels(target_id)
+        item = dict(target)
+        item["channels"] = channels
+        item["channel_count"] = len(channels)
+        return success_body(item)
+
+    @app.delete("/api/v1/industry-targets/{target_id}")
+    def delete_industry_target(target_id: str, request: Request):
+        actor, target = _visible_target(request, target_id, admin=True)
+        admin_ops.delete_record(storage, actor, "industry_targets", target_id,
+                                target)
+        return success_body({"target_id": target_id})
 
     return app
 

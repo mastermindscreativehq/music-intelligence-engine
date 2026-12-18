@@ -62,6 +62,7 @@ from outreach.providers import provider_descriptors
 from opportunity import service as opportunity_service
 
 from auth import entitlements
+from backend import admin_ops
 from backend import entitled_reads
 
 MAX_LIMIT = 200
@@ -78,7 +79,9 @@ LIST_PARAMS = ("limit", "offset", "q", "status", "genre", "format",
                "qualification_status", "review_status")
 DJ_PARAMS = ("limit", "offset", "q", "genre", "country", "location",
              "station", "sort", "order")
-INDUSTRY_TARGET_PARAMS = ("limit", "offset", "category", "country")
+INDUSTRY_TARGET_PARAMS = ("limit", "offset", "category", "country", "q",
+                          "genre", "platform", "state_or_region",
+                          "has_contact")
 # Phase 4c: independent public-web DJ discovery. This crawler independently
 # seeks live candidates and is deliberately never radio-station-derived.
 DJ_DISCOVER_PARAMS = ("limit", "offset", "q", "country", "location",
@@ -256,6 +259,18 @@ ROUTE_TABLE = (
      "/api/v1/admin/users/{user_id}", ()),
     ("POST", re.compile(r"^/api/v1/admin/vault/release$"),
      "/api/v1/admin/vault/release", ()),
+    ("POST", re.compile(r"^/api/v1/discovery-requests/(?P<request_id>[^/]+)/fulfil$"),
+     "/api/v1/discovery-requests/{request_id}/fulfil", ()),
+    ("GET", re.compile(r"^/api/v1/admin/vault$"), "/api/v1/admin/vault",
+     ("category", "tier", "q", "assignment", "limit", "offset")),
+    ("GET", re.compile(r"^/api/v1/admin/audit$"), "/api/v1/admin/audit",
+     ("action", "limit", "offset")),
+    ("POST", re.compile(r"^/api/v1/admin/discovery/jobs$"),
+     "/api/v1/admin/discovery/jobs", ()),
+    ("GET", re.compile(r"^/api/v1/admin/discovery/jobs$"),
+     "/api/v1/admin/discovery/jobs", ("limit",)),
+    ("GET", re.compile(r"^/api/v1/admin/discovery/jobs/(?P<run_id>job_[0-9a-f]+)$"),
+     "/api/v1/admin/discovery/jobs/{run_id}", ()),
 )
 
 
@@ -672,6 +687,11 @@ def dispatch(service, method: str, path: str, params: dict,
                            discover_fetcher=discover_fetcher,
                            headers=headers,
                            discovery_scheduler=discovery_scheduler)
+        except admin_ops.OpError as exc:
+            body = error_body(exc.code, str(exc))
+            if exc.details is not None:
+                body["error"]["details"] = exc.details
+            return exc.status, body
         except Unauthorized as exc:
             # Personal-data routes fail closed without a valid session token.
             return 401, error_body("unauthorized", str(exc))
@@ -792,6 +812,12 @@ def _handle(service, method: str, match: re.Match, params: dict,
                     "user_id": user["user_id"],
                     "email": user["email"],
                     "name": user.get("name"),
+                    # Same fields as backend.app's /auth/me (contract parity).
+                    "is_admin": entitlements.is_admin(user),
+                    "plan": user.get("plan", "free"),
+                    "station_limit": user.get("station_limit", 100),
+                    "dj_limit": user.get("dj_limit", 100),
+                    "industry_target_limit": user.get("industry_target_limit", 100),
                 },
                 "gmail_connected": account is not None,
                 "gmail_email": (account.get("email") or user.get("email"))
@@ -888,25 +914,11 @@ def _handle(service, method: str, match: re.Match, params: dict,
             {"providers": provider_descriptors(account)})
 
     if path == "/api/v1/plan" and method == "GET":
-        # Truthful entitlement report. This deployment ships NO billing and
-        # NO paid tiers, so there is nothing to upgrade to: every signed-in
-        # operator has full access. Nothing here invents a price or a
-        # feature gate. ``signed_in`` lets the profile page tailor its copy.
-        user = _get_current_user(service, headers)
-        return 200, success_body({
-            "plan": {
-                "id": "full",
-                "name": "Full access",
-                "billing_configured": False,
-                "upgrade_available": False,
-                "note": (
-                    "This deployment has no billing or paid tiers configured. "
-                    "Every feature is available to signed-in operators; there "
-                    "is no upgrade to purchase."
-                ),
-            },
-            "signed_in": user is not None,
-        })
+        # Truthful entitlement report: shared with the FastAPI app
+        # (billing.plans.plan_report). Nothing here invents a price.
+        from billing.plans import plan_report
+        return 200, success_body(plan_report(
+            service, _get_current_user(service, headers)))
 
     def require_station(key: str) -> dict:
         row = service.get_station(key)
@@ -1190,57 +1202,64 @@ def _handle(service, method: str, match: re.Match, params: dict,
             has_contact=_opt_bool(params, "has_contact"),
             has_route=_opt_bool(params, "has_route"),
             outreach_status=outreach_status, sort=sort, order=order,
-            visibility=entitlements.scope_for(user))
+            # Plan window included (parity with backend.app).
+            visibility=entitlements.scope_for(user, "stations"))
         return 200, success_body(payload)
 
     # -- Phase 11: automation discovery jobs ----------------------------------
+    flat = {k: v[0] for k, v in (params or {}).items() if v}
+
     if path == "/api/v1/discovery-requests":
         user = _require_session(service, headers)
         if method == "POST":
-            payload = _parse_json_body(body)
-            category = str(payload.get("category") or "").strip()
-            if not category:
-                raise ValueError("category is required")
-            return 201, success_body(service.create_discovery_request(user, {
-                "category": category, "genre": payload.get("genre"),
-                "region": payload.get("region"), "notes": payload.get("notes")}))
+            return 201, success_body(admin_ops.create_request(
+                service, user, _parse_json_body(body)))
         if method == "GET":
-            return 200, success_body({"requests": service.list_discovery_requests(user)})
+            return 200, success_body(admin_ops.list_requests(service, user, flat))
+
+    if path.startswith("/api/v1/discovery-requests/") and path.endswith("/fulfil"):
+        actor = _require_admin(service, headers)
+        return 200, success_body(admin_ops.fulfil_request(
+            service, actor, match.group("request_id"), _parse_json_body(body)))
 
     if path.startswith("/api/v1/discovery-requests/") and method == "PATCH":
-        _require_admin(service, headers)
-        request_id = match.group("request_id")
-        payload = _parse_json_body(body)
-        if payload.get("status") not in (None, "approved", "fulfilled", "declined"):
-            raise ValueError("invalid request status")
-        row = service.update_discovery_request(request_id, payload)
-        if not row:
-            raise ValueError("unknown discovery request")
-        return 200, success_body(row)
+        actor = _require_admin(service, headers)
+        return 200, success_body(admin_ops.update_request(
+            service, actor, match.group("request_id"), _parse_json_body(body)))
 
     if path == "/api/v1/admin/users" and method == "GET":
         _require_admin(service, headers)
-        return 200, success_body({"users": service.vault_users()})
+        return 200, success_body(admin_ops.list_users(service, flat))
 
     if path.startswith("/api/v1/admin/users/") and method == "PATCH":
+        actor = _require_admin(service, headers)
+        return 200, success_body(admin_ops.update_user(
+            service, actor, match.group("user_id"), _parse_json_body(body)))
+
+    if path == "/api/v1/admin/vault" and method == "GET":
         _require_admin(service, headers)
-        payload = _parse_json_body(body)
-        if payload.get("plan") not in (None, "free", "pro", "label"):
-            raise ValueError("plan must be free, pro, or label")
-        return 200, success_body({"user": service.vault_update_user(
-            match.group("user_id"), payload)})
+        return 200, success_body(admin_ops.vault_browse(service, flat))
 
     if path == "/api/v1/admin/vault/release" and method == "POST":
+        actor = _require_admin(service, headers)
+        return 200, success_body(admin_ops.vault_release(
+            service, actor, _parse_json_body(body)))
+
+    if path == "/api/v1/admin/audit" and method == "GET":
         _require_admin(service, headers)
-        payload = _parse_json_body(body)
-        category, ids, tier = payload.get("category"), payload.get("target_ids"), payload.get("visibility_tier")
-        if category not in ("stations", "djs", "industry_targets") or not isinstance(ids, list) or not ids:
-            raise ValueError("category and target_ids are required")
-        if tier not in (None, "vault_only", "free_pool", "pro_pool"):
-            raise ValueError("invalid visibility tier")
-        return 200, success_body({"updated": service.vault_release(
-            category, ids, tier, payload.get("assigned_user_id")),
-            "category": category, "target_ids": ids})
+        return 200, success_body(admin_ops.audit_log(service, flat))
+
+    if path == "/api/v1/admin/discovery/jobs":
+        actor = _require_admin(service, headers)
+        if method == "POST":
+            submit = discovery_scheduler.submit if discovery_scheduler else None
+            return 202, success_body(admin_ops.launch_discovery(
+                service, actor, _parse_json_body(body), submit))
+        return 200, success_body(admin_ops.list_jobs(service, flat))
+
+    if path.startswith("/api/v1/admin/discovery/jobs/"):
+        _require_admin(service, headers)
+        return 200, success_body(admin_ops.get_job(service, match.group("run_id")))
 
     if path == "/api/v1/discovery/jobs":
         if method != "POST":
@@ -1404,7 +1423,7 @@ def _handle(service, method: str, match: re.Match, params: dict,
         if method == "DELETE":
             # DJ records are shared directory data: deleting one is
             # admin-only, checked before the record is even looked up.
-            _require_admin(service, headers)
+            actor = _require_admin(service, headers)
         else:
             user = _require_session(service, headers)
             if not entitlements.can_view(service, user, "djs", dj_id):
@@ -1413,7 +1432,8 @@ def _handle(service, method: str, match: re.Match, params: dict,
         if detail is None:
             raise DjNotFound(f"unknown dj {dj_id!r}")
         if method == "DELETE":
-            service.delete_dj(dj_id)
+            # Delete and audit row commit together (admin_ops.delete_record).
+            admin_ops.delete_record(service, actor, "djs", dj_id, detail)
             return 200, success_body({"dj_id": dj_id})
         return 200, success_body(detail)
 
@@ -1424,7 +1444,10 @@ def _handle(service, method: str, match: re.Match, params: dict,
         return 200, success_body(entitled_reads.industry_targets_page(
             service, _get_current_user(service, headers), limit=limit,
             offset=offset, category=_first(params, "category"),
-            country=_first(params, "country")))
+            country=_first(params, "country"), q=_first(params, "q"),
+            genre=_first(params, "genre"), platform=_first(params, "platform"),
+            state_or_region=_first(params, "state_or_region"),
+            has_contact=_opt_bool(params, "has_contact")))
 
     if path.startswith("/api/v1/industry-targets/"):
         target_id = match.group("target_id")
@@ -1443,7 +1466,8 @@ def _handle(service, method: str, match: re.Match, params: dict,
                 "total": len(channels),
             })
         if method == "DELETE":
-            service.delete_industry_target(target_id)
+            admin_ops.delete_record(service, user, "industry_targets",
+                                    target_id, target)
             return 200, success_body({"target_id": target_id})
         item = dict(target)
         item["channels"] = channels

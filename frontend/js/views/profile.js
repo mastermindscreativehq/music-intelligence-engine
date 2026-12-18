@@ -17,6 +17,7 @@
 import { api, ApiError } from "../api.js";
 import { el } from "../dom.js";
 import { refreshAccountArea } from "./account.js";
+import { plansHref } from "../router.js";
 
 function errorText(error) {
   if (error instanceof ApiError || (error && error.message)) {
@@ -240,13 +241,19 @@ function renderServicesSection(host, providers, reload) {
 
 function renderPlanSection(host, data) {
   const plan = (data && data.plan) || {};
+  const requests = (data && data.discovery_requests) || {};
   host.replaceChildren(
     el("h2", {}, "Plan"),
     el("dl", { class: "kv" },
       el("dt", {}, "Plan"), el("dd", {}, plan.name || "—"),
-      el("dt", {}, "Billing"),
+      el("dt", {}, "Custom discovery"),
+      el("dd", {}, requests.allowed
+        ? (requests.monthly_quota
+          ? `${requests.used_this_month} of ${requests.monthly_quota} requests used this month`
+          : "Available")
+        : "Not included in this plan"),
+      el("dt", {}, "Online billing"),
       el("dd", {}, plan.billing_configured ? "Configured" : "Not configured")),
-    el("p", { class: "note-honest" },
-      plan.note
-      || "Plan information is unavailable for this deployment."));
+    plan.note ? el("p", { class: "note-honest" }, plan.note) : null,
+    el("a", { class: "linkish", href: plansHref }, "Plans, usage and billing →"));
 }
