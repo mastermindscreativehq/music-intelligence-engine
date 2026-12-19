@@ -7,12 +7,21 @@
       content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self' __MIE_API_BASE_URL__; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>Music Intelligence Engine</title>
 <link rel="stylesheet" href="/css/app.css">
+<link rel="stylesheet" href="/css/theme.css">
+<meta name="theme-color" content="#070914">
 </head>
 <body>
+<div class="ambient" aria-hidden="true">
+  <div class="ambient-glow glow-a"></div>
+  <div class="ambient-glow glow-b"></div>
+  <div class="ambient-glow glow-c"></div>
+  <canvas id="ambient-canvas" class="ambient-canvas"></canvas>
+  <div class="ambient-grain"></div>
+</div>
 <a class="skip-link" href="#view">Skip to content</a>
 <header id="app-header">
   <button id="nav-toggle" class="nav-toggle" type="button" aria-controls="app-nav" aria-expanded="false" aria-label="Open navigation">Menu</button>
-  <a class="brand" href="#/"><span class="brand-mark" aria-hidden="true">MIE</span> Music Intelligence Engine</a>
+  <a class="brand" href="#/"><span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></span><span class="brand-text"><span class="brand-name">Music Intelligence Engine</span><span class="brand-tag">Command centre</span></span></a>
   <span class="spacer"></span>
   <span id="plan-badge" class="badge badge-muted nav-hidden" data-auth title="your plan"></span>
   <span id="basket-count" class="badge badge-accent nav-hidden" data-auth title="recipients selected for outreach (your working list)">selected: 0</span>

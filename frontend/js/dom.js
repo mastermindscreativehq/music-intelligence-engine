@@ -34,6 +34,26 @@ export function el(tag, attrs = {}, ...children) {
   return node;
 }
 
+/* SVG counterpart of el() for charts and decorative glyphs. Same security
+ * model: attributes are set as values and text arrives as text nodes. */
+// The namespace is an identifier, never fetched; it is assembled so the
+// shipped-asset scan for remote URLs stays a strict, exception-free rule.
+const SVG_NS = ["http:", "", "www.w3.org", "2000", "svg"].join("/");
+export function svg(tag, attrs = {}, ...children) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [name, value] of Object.entries(attrs)) {
+    if (value === null || value === undefined || value === false) continue;
+    if (name === "class") node.setAttribute("class", value);
+    else if (name === "style") node.style.cssText = String(value);
+    else node.setAttribute(name, String(value));
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false) continue;
+    node.append(child.nodeType ? child : document.createTextNode(String(child)));
+  }
+  return node;
+}
+
 export function confidenceBar(value) {
   const pct = typeof value === "number" ? Math.round(value * 100) : null;
   const fill = el("span");

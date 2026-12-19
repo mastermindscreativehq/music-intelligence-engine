@@ -14,11 +14,13 @@
  *   Audit log     who did what, with before/after state */
 
 import { api, ApiError } from "../api.js";
+import { gauge } from "../charts.js";
 import { chips, el } from "../dom.js";
 import { currentUser } from "../session.js";
+import { playViewEnter } from "../motion.js";
 import {
   confirmDialog, emptyState, errorState, errorText, field, loadingState,
-  modal, pageHead, pagination, resultSummary, select, toast,
+  modal, pageHead, pagination, resultSummary, select, skeleton, toast,
 } from "../ui.js";
 import { REQUEST_CATEGORIES, requestCategoryLabel } from "./categories.js";
 import { statusBadge } from "./requests.js";
@@ -57,6 +59,51 @@ function fmtDate(value) {
   return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString();
 }
 
+const JOB_TONES = {
+  queued: "violet", running: "cyan", completed: "green",
+  completed_with_failures: "amber", not_configured: "slate", failed: "magenta",
+};
+
+function jobStatusPill(status) {
+  const active = ACTIVE_JOB.has(status);
+  return el("span", { class: `status-pill tone-${JOB_TONES[status] || "slate"}${active ? " is-active" : ""}` },
+    String(status || "unknown").replace(/_/g, " "));
+}
+
+function jobCard(job) {
+  const active = ACTIVE_JOB.has(job.status);
+  const failed = job.status === "failed";
+  const stat = (value, label) => el("div", { class: "job-stat" }, el("strong", {}, String(value ?? 0)), el("span", {}, label));
+  return el("article", { class: `job-card${active ? " is-active" : ""}${failed ? " is-failed" : ""}` },
+    el("div", { class: "job-head" },
+      el("div", { class: "job-title" },
+        el("strong", {}, ORG_TYPES.find(([v]) => v === job.organization_type)?.[1] || job.organization_type),
+        el("code", { class: "dim small" }, job.run_id)),
+      el("div", { class: "job-title" }, jobStatusPill(job.status),
+        el("span", { class: "dim small" }, fmtDate(job.started_at)))),
+    // The job row has no planned-total field, so an active job shows an
+    // indeterminate bar (work in progress) rather than an invented percentage.
+    active ? el("span", { class: "progress-indeterminate", role: "progressbar", "aria-label": `${job.run_id} in progress` }) : null,
+    el("div", { class: "job-stats" },
+      stat(job.queries_run, "Requests"), stat(job.candidates_found, "Found"),
+      stat(job.records_ingested, "Saved"), stat(job.duplicates, "Duplicates"), stat(job.failures, "Failures")),
+    job.error ? el("p", { class: "danger-text small" }, job.error) : null);
+}
+
+function budgetPanel(s) {
+  const used = Number(s.used || 0);
+  const budget = Number(s.daily_budget || 0);
+  const stat = (value, label) => el("div", { class: "budget-stat" }, el("strong", {}, String(value ?? "—")), el("span", {}, label));
+  return [
+    el("div", { class: "card-head" }, el("h2", {}, "SerpAPI budget"), el("span", { class: "dim small" }, `${s.day} (UTC)`)),
+    el("div", { class: "budget-panel" },
+      gauge(used, budget, { label: `${used} of ${budget} search requests used today` }),
+      el("div", { class: "budget-stats" },
+        stat(used, "Used"), stat(s.remaining, "Left"), stat(s.per_run_max, "Max / run")),
+      el("p", { class: "dim small" }, `${used} of ${budget} shared search requests used today. The budget resets at 00:00 UTC.`)),
+  ];
+}
+
 function compact(payload) {
   const out = {};
   for (const [k, v] of Object.entries(payload)) {
@@ -75,15 +122,16 @@ function discoveryTab(host, preset = {}) {
   const query = input("query", "e.g. indie rock college radio stations", preset.query || "");
   query.required = true;
   const stationType = field("Station type", input("station_type", "college, community…"));
-  const spend = el("div", { class: "spend-panel" }, loadingState("Loading budget…"));
-  const jobs = el("div", {}, loadingState("Loading jobs…"));
+  const spend = el("div", { class: "spend-panel" },
+    el("div", { class: "card-head" }, el("h2", {}, "SerpAPI budget")), skeleton({ count: 3, label: "Loading budget…" }));
+  const jobs = el("div", {}, skeleton({ kind: "rows", count: 3, label: "Loading jobs…" }));
   const status = el("p", { class: "form-status", role: "status" });
   const submit = el("button", { class: "primary", type: "submit" }, "Launch discovery");
   const syncType = () => { stationType.hidden = orgType.value !== "radio"; };
   orgType.addEventListener("change", syncType);
   syncType();
 
-  const form = el("form", { class: "filter-bar", onSubmit: async (event) => {
+  const form = el("form", { class: "filter-bar launch-form", onSubmit: async (event) => {
     event.preventDefault();
     const data = Object.fromEntries(new FormData(form).entries());
     const payload = compact({ ...data, limit: data.limit ? Number(data.limit) : undefined });
@@ -121,39 +169,29 @@ function discoveryTab(host, preset = {}) {
     stopPolling();
     try {
       const data = await api.discoveryJobs({ limit: 20 });
-      const s = data.spend || {};
-      const pct = s.daily_budget ? Math.min(100, Math.round((s.used / s.daily_budget) * 100)) : 0;
-      const bar = el("span", { class: "meter-fill" });
-      bar.style.width = `${pct}%`;
-      spend.replaceChildren(
-        el("div", { class: "usage-head" }, el("strong", {}, `SerpAPI budget · ${s.day} (UTC)`),
-          el("span", { class: "dim" }, `${s.used} of ${s.daily_budget} requests used · ${s.remaining} left · max ${s.per_run_max} per run`)),
-        el("span", { class: "meter", role: "img", "aria-label": `${s.used} of ${s.daily_budget} requests used` }, bar));
+      spend.replaceChildren(...budgetPanel(data.spend || {}));
       const rows = data.jobs || [];
       jobs.replaceChildren(rows.length
-        ? el("div", { class: "table-wrap" }, el("table", { class: "results" },
-          el("thead", {}, el("tr", {}, ["Job", "Status", "Requests", "Found", "Saved", "Duplicates", "Failures", "Started"]
-            .map((h) => el("th", { scope: "col" }, h)))),
-          el("tbody", {}, rows.map((job) => el("tr", {},
-            el("td", {}, el("div", {}, job.organization_type), el("code", { class: "dim small" }, job.run_id)),
-            el("td", {}, el("span", { class: `badge ${job.status === "completed" ? "badge-ok" : ACTIVE_JOB.has(job.status) ? "badge-accent" : "badge-warn"}` }, job.status),
-              job.error ? el("div", { class: "danger-text small" }, job.error) : null),
-            el("td", {}, String(job.queries_run ?? 0)), el("td", {}, String(job.candidates_found ?? 0)),
-            el("td", {}, String(job.records_ingested ?? 0)), el("td", {}, String(job.duplicates ?? 0)),
-            el("td", {}, String(job.failures ?? 0)), el("td", { class: "dim" }, fmtDate(job.started_at)))))))
-        : emptyState({ title: "No discovery jobs yet." }));
+        ? el("div", { class: "job-list" }, rows.map(jobCard))
+        : emptyState({ title: "No discovery jobs yet.", body: "Launched jobs appear here with live status while they run." }));
       if (rows.some((job) => ACTIVE_JOB.has(job.status))) pollTimer = setTimeout(refresh, 5000);
     } catch (error) {
+      // The budget arrives in the same response as the jobs: when the request
+      // fails, both panels must leave their loading state (the budget panel
+      // used to stay on "Loading budget…" forever).
+      spend.replaceChildren(el("div", { class: "card-head" }, el("h2", {}, "SerpAPI budget")),
+        errorState(error, refresh));
       jobs.replaceChildren(errorState(error, refresh));
     }
   }
 
   host.replaceChildren(
-    el("section", { class: "card" }, el("h2", {}, "Launch discovery"),
-      el("p", { class: "dim" }, "New records land in the vault (vault only) for review. Release them to a pool from the Vault release manager."),
-      form),
-    el("section", { class: "card" }, spend),
-    el("section", { class: "card" }, el("div", { class: "record-head" }, el("h2", {}, "Recent jobs"),
+    el("div", { class: "console-grid" },
+      el("section", { class: "card" }, el("h2", {}, "Launch discovery"),
+        el("p", { class: "dim" }, "New records land in the vault (vault only) for review. Release them to a pool from the Vault release manager."),
+        form),
+      el("section", { class: "card" }, spend)),
+    el("section", { class: "card" }, el("div", { class: "card-head" }, el("h2", {}, "Recent jobs"),
       el("button", { class: "subtle", type: "button", onClick: refresh }, "Refresh")), jobs));
   refresh();
 }
@@ -250,11 +288,13 @@ function vaultTab(host) {
     try {
       const data = await api.adminVault(compact(state));
       const c = data.tier_counts || {};
+      const tierStat = (badge, value, note) => el("div", { class: "tier-stat" }, badge,
+        el("strong", {}, Number(value ?? 0).toLocaleString()), note ? el("span", { class: "dim small" }, note) : null);
       counts.replaceChildren(
-        el("span", {}, tierBadge("free_pool"), ` ${c.free_pool ?? 0} / cap ${data.starter_pool_cap}`),
-        el("span", {}, tierBadge("pro_pool"), ` ${c.pro_pool ?? 0}`),
-        el("span", {}, tierBadge("vault_only"), ` ${c.vault_only ?? 0}`),
-        el("span", {}, el("span", { class: "badge badge-warn" }, "Assigned"), ` ${c.assigned ?? 0}`));
+        tierStat(tierBadge("free_pool"), c.free_pool, `cap ${Number(data.starter_pool_cap).toLocaleString()}`),
+        tierStat(tierBadge("pro_pool"), c.pro_pool),
+        tierStat(tierBadge("vault_only"), c.vault_only, "awaiting release"),
+        tierStat(el("span", { class: "badge badge-warn" }, "Assigned"), c.assigned, "exclusive to one user"));
       const rows = data.records || [];
       if (!rows.length) {
         table.replaceChildren(emptyState({ title: "No records match.", filtered: true }));
@@ -454,7 +494,15 @@ function requestsTab(host, openLauncher) {
     try {
       const data = await api.discoveryRequests(compact({ status: filter }));
       const rows = data.requests || [];
-      if (!rows.length) { list.replaceChildren(emptyState({ title: "No requests in this view." })); return; }
+      if (!rows.length) {
+        const label = { pending: "pending", approved: "in-research", fulfilled: "fulfilled", declined: "declined" }[filter];
+        list.replaceChildren(emptyState(label
+          ? { title: `No ${label} requests.`, filtered: true, onReset: () => { filter = ""; load(); },
+            body: "Pro and Label users file requests from their Discovery requests page. Clear the filter to see every status." }
+          : { title: "No discovery requests have been filed yet.",
+            body: "Requests from Pro and Label users appear here as soon as they are filed." }));
+        return;
+      }
       list.replaceChildren(el("div", { class: "request-list" }, rows.map((r) => {
         const open = r.status === "pending" || r.status === "approved";
         return el("article", { class: "request-item" },
@@ -487,6 +535,8 @@ function requestsTab(host, openLauncher) {
 
 /* -- Audit log ------------------------------------------------------------ */
 
+const AUDIT_TONES = { user: "violet", vault: "cyan", request: "amber", discovery: "green", record: "magenta" };
+
 function auditTab(host) {
   stopPolling();
   let state = { action: "", limit: 50, offset: 0 };
@@ -504,12 +554,13 @@ function auditTab(host) {
       if (!rows.length) { list.replaceChildren(emptyState({ title: "No audit entries yet." })); return; }
       list.replaceChildren(
         resultSummary({ total: data.total, offset: data.offset, count: rows.length, noun: "entry", nounPlural: "entries" }),
-        el("div", { class: "audit-list" }, rows.map((row) => el("details", { class: "audit-row" },
+        el("div", { class: "audit-list audit-timeline" }, rows.map((row) => el("details", { class: "audit-row" },
           el("summary", {},
-            el("span", { class: "dim" }, fmtDate(row.created_at)), " ",
-            el("strong", {}, row.action), " ",
-            el("span", {}, `${row.target_type || ""} ${row.target_id ? "· " + String(row.target_id).slice(0, 80) : ""}`), " ",
-            el("span", { class: "dim" }, `by ${row.actor_email || "system"}`)),
+            el("span", { class: `status-pill tone-${AUDIT_TONES[String(row.action).split(".")[0]] || "slate"} audit-action` }, row.action),
+            el("span", { class: "audit-main" },
+              el("span", {}, `${row.target_type || ""} ${row.target_id ? "· " + String(row.target_id).slice(0, 80) : ""}`),
+              el("span", { class: "dim small" }, `by ${row.actor_email || "system"}`)),
+            el("time", { class: "dim small", datetime: row.created_at }, fmtDate(row.created_at))),
           el("div", { class: "two-col" },
             el("div", {}, el("h3", {}, "Before"), el("pre", { class: "json" }, row.before_state == null ? "—" : JSON.stringify(row.before_state, null, 2))),
             el("div", {}, el("h3", {}, "After"), el("pre", { class: "json" }, row.after_state == null ? "—" : JSON.stringify(row.after_state, null, 2))))))),
@@ -529,8 +580,8 @@ function auditTab(host) {
 
 export function renderAdminView(root) {
   const panel = el("div", { class: "admin-panel" }, loadingState("Checking access…"));
-  const tabBar = el("div", { class: "segmented", role: "tablist", "aria-label": "Admin tools" });
-  root.append(pageHead("Admin", "Admin Chamber", "Discovery, vault releases, plans, requests and the audit trail."), tabBar, panel);
+  const tabBar = el("div", { class: "segmented console-tabs", role: "tablist", "aria-label": "Admin tools" });
+  root.append(pageHead("Admin · operations console", "Admin Chamber", "Discovery, vault releases, plans, requests and the audit trail."), tabBar, panel);
 
   function show(tab, preset) {
     for (const button of tabBar.querySelectorAll("button")) {
@@ -543,7 +594,18 @@ export function renderAdminView(root) {
     else if (tab === "users") usersTab(panel);
     else if (tab === "requests") requestsTab(panel, (p) => show("discovery", p));
     else auditTab(panel);
+    playViewEnter(panel);
   }
+
+  // On narrow screens the tab bar scrolls sideways: fade whichever edge has
+  // more tabs beyond it, so it is clear the row continues.
+  const syncScrollHint = () => {
+    const overflow = tabBar.scrollWidth - tabBar.clientWidth;
+    tabBar.classList.toggle("can-scroll-left", overflow > 1 && tabBar.scrollLeft > 1);
+    tabBar.classList.toggle("can-scroll-right", overflow > 1 && tabBar.scrollLeft < overflow - 1);
+  };
+  tabBar.addEventListener("scroll", syncScrollHint, { passive: true });
+  if (typeof ResizeObserver === "function") new ResizeObserver(syncScrollHint).observe(tabBar);
 
   currentUser().then((user) => {
     if (!user || !user.is_admin) {
@@ -552,7 +614,11 @@ export function renderAdminView(root) {
       return;
     }
     tabBar.replaceChildren(...TABS.map(([id, label]) => el("button", { type: "button", role: "tab",
-      class: "seg", dataset: { tab: id }, onClick: () => show(id) }, label)));
+      class: "seg", dataset: { tab: id }, onClick: (event) => {
+        show(id);
+        event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
+      } }, label)));
     show("discovery");
+    syncScrollHint();
   });
 }

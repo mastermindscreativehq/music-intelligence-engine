@@ -533,14 +533,14 @@ export function renderTracksView(root) {
               ? "No releases match the current filter. Try resetting the filter."
               : "No releases yet. Add one above by its title, artist and "
                 + "listening link.")
-          : el("table", { class: "results" },
+          : el("div", { class: "table-wrap" }, el("table", { class: "results" },
             el("thead", {}, el("tr", {},
               el("th", {}, "release"), el("th", {}, "listening link"),
               el("th", {}, "storyline"), el("th", {}, "status"),
               el("th", {}, "added"), el("th", {}, "actions"))),
             el("tbody", {},
               (data.tracks || []).map((track) =>
-                trackRow(track, detailBox, load)))),
+                trackRow(track, detailBox, load))))),
         pagination(data));
     } catch (error) {
       resultsCard.replaceChildren(
