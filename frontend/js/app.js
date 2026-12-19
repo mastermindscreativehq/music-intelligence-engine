@@ -25,6 +25,7 @@ import { renderPlansView } from "./views/plans.js";
 import { renderRequestsView } from "./views/requests.js";
 import { renderTargetProfileView } from "./views/targetProfile.js";
 import { currentPlan, currentUser, PLAN_NAMES } from "./session.js";
+import { playViewEnter, startAmbient } from "./motion.js";
 
 const viewRoot = document.getElementById("view");
 const basketCount = document.getElementById("basket-count");
@@ -83,8 +84,25 @@ if (navToggle) {
     navToggle.setAttribute("aria-expanded", String(open));
   });
 }
+// Mobile drawer: a tap outside the drawer (on the dimmed page) or Escape
+// closes it.
+function closeNav() {
+  if (!document.body.classList.contains("nav-open")) return;
+  document.body.classList.remove("nav-open");
+  if (navToggle) navToggle.setAttribute("aria-expanded", "false");
+}
+document.addEventListener("click", (event) => {
+  if (nav && !nav.contains(event.target) && navToggle && !navToggle.contains(event.target)) closeNav();
+});
+document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeNav(); });
 window.addEventListener("hashchange", markActiveLink);
 markActiveLink();
+
+// Decorative ambient layer (sound waves + particles) and the view entrance
+// animation. Both are presentation only and switch off under reduced motion.
+startAmbient(document.getElementById("ambient-canvas"));
+window.addEventListener("hashchange", () => playViewEnter(viewRoot));
+playViewEnter(viewRoot);
 
 const basket = new Basket(window.sessionStorage);
 

@@ -19,11 +19,32 @@ export function pageHead(kicker, title, lead, ...actions) {
 
 export function loadingState(label = "Loading…") {
   return el("div", { class: "state state-loading", role: "status", "aria-live": "polite" },
-    el("span", { class: "spinner", "aria-hidden": "true" }), el("span", {}, label));
+    eqLoader(), el("span", {}, label));
+}
+
+/* Animated equalizer glyph used as the loading indicator. */
+export function eqLoader() {
+  return el("span", { class: "eq-loader", "aria-hidden": "true" },
+    el("span"), el("span"), el("span"), el("span"));
+}
+
+/* Placeholder blocks shaped like the content that is loading. `kind` is
+ * "lines" (text rows), "tiles" (KPI cards) or "rows" (table rows). */
+export function skeleton({ kind = "lines", count = 3, label = "Loading…" } = {}) {
+  return el("div", { class: `skeleton skeleton-${kind}`, role: "status", "aria-live": "polite" },
+    el("span", { class: "sr-only" }, label),
+    Array.from({ length: count }, () => el("span", { class: "skeleton-block", "aria-hidden": "true" })));
 }
 
 export function errorText(error) {
   if (error instanceof ApiError) {
+    // The API answered, but this build of the backend has no such route: the
+    // console is newer than the deployed server (seen when a frontend deploy
+    // lands before the matching backend deploy). Say so instead of the raw
+    // "no route for this path".
+    if (error.status === 404 && error.code === "route_not_found") {
+      return "This feature is not available on the connected API server yet: it is running an older backend version than this console. It will work once the backend is updated.";
+    }
     if (error.status === 401) return "Your session has expired. Sign in again to continue.";
     if (error.status === 403) return error.message || "You do not have access to this.";
     return error.message || error.code;
@@ -60,7 +81,9 @@ export function resultSummary({ total, offset, count, noun, nounPlural }) {
 }
 
 export function pagination({ total, limit, offset, onPage }) {
-  if (!total || total <= limit) return null;
+  // An empty fragment, not null: callers pass this straight to
+  // replaceChildren(), which would render a null as the text "null".
+  if (!total || total <= limit) return new DocumentFragment();
   const page = Math.floor(offset / limit) + 1;
   const pages = Math.max(1, Math.ceil(total / limit));
   return el("nav", { class: "pager", "aria-label": "Pagination" },
