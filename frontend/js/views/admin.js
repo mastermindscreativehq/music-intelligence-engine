@@ -7,8 +7,9 @@
  *
  *   Discovery     launch a discovery job under the shared SerpAPI budget and
  *                 watch it run (GET /admin/discovery/jobs, polled while active)
- *   Vault         search records, select them, and move them between tiers or
- *                 assign them, with confirmation and the Starter-pool cap
+ *   Vault         search records, inspect one (read-only detail dialog), select
+ *                 them, and move them between tiers or assign them, with
+ *                 confirmation and the Starter-pool cap
  *   Users         search users and change plans and admin roles
  *   Requests      review, approve, decline, annotate and fulfil requests
  *   Audit log     who did what, with before/after state */
@@ -24,6 +25,7 @@ import {
 } from "../ui.js";
 import { REQUEST_CATEGORIES, requestCategoryLabel } from "./categories.js";
 import { statusBadge } from "./requests.js";
+import { openRecordDetail } from "./adminRecordDetail.js";
 
 const TABS = [
   ["discovery", "Discovery launcher"],
@@ -311,19 +313,28 @@ function vaultTab(host) {
         resultSummary({ total: data.total, offset: data.offset, count: rows.length, noun: "record" }),
         el("div", { class: "table-wrap" }, el("table", { class: "results" },
           el("thead", {}, el("tr", {}, el("th", {}, all),
-            ["Record", "Type / detail", "Location", "Genres", "Tier", "Assigned to"].map((h) => el("th", { scope: "col" }, h)))),
+            ["Record", "Type / detail", "Location", "Genres", "Tier", "Assigned to"].map((h) => el("th", { scope: "col" }, h)),
+            el("th", { scope: "col" }, el("span", { class: "sr-only" }, "Details")))),
           el("tbody", {}, rows.map((r) => {
             const box = el("input", { type: "checkbox", "data-id": r.record_id, "aria-label": `Select ${r.name}`,
               checked: selected.has(r.record_id) });
             box.addEventListener("change", () => { box.checked ? selected.add(r.record_id) : selected.delete(r.record_id); renderBar(); });
+            // Inspecting is read-only and separate from selection: only the
+            // title and the View details button open the dialog (the row and
+            // the checkbox cell have no click handler), and the list behind
+            // the dialog keeps its filters, page and selection.
+            const inspect = () => openRecordDetail(data.category || state.category, r);
             return el("tr", {},
               el("td", {}, box),
-              el("td", {}, el("strong", {}, r.name || "(unnamed)"), el("div", { class: "dim small" }, el("code", {}, r.record_id))),
+              el("td", {}, el("button", { class: "linkish record-open", type: "button", onClick: inspect,
+                "aria-label": `View details for ${r.name || r.record_id}` }, r.name || "(unnamed)"),
+                el("div", { class: "dim small" }, el("code", {}, r.record_id))),
               el("td", { class: "dim" }, [r.subtype, r.detail].filter(Boolean).join(" · ") || "—"),
               el("td", { class: "dim" }, [r.city, r.state_or_region, r.country].filter(Boolean).join(", ") || "—"),
               el("td", {}, chips((r.genres || []).slice(0, 4))),
               el("td", {}, tierBadge(r.visibility_tier)),
-              el("td", { class: "dim" }, r.assigned_user_email || (r.assigned_user_id ? r.assigned_user_id : "—")));
+              el("td", { class: "dim" }, r.assigned_user_email || (r.assigned_user_id ? r.assigned_user_id : "—")),
+              el("td", { class: "actions-cell" }, el("button", { class: "subtle", type: "button", onClick: inspect }, "View details")));
           })))),
         pagination({ total: data.total, limit: data.limit, offset: data.offset,
           onPage: (offset) => { state.offset = offset; load(); } }));

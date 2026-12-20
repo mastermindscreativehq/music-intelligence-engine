@@ -755,3 +755,43 @@ footer.page-foot a { color: var(--muted); }
   #app-header, .app-nav, .toast, .bulk-bar, .console-tabs { backdrop-filter: none; -webkit-backdrop-filter: none; background: var(--panel-solid); }
 }
 .segmented:empty { display: none; }
+
+/* -- admin record inspector (Vault release manager) ---------------------------------------- */
+
+button.linkish.record-open { font-weight: 600; font-size: inherit; text-align: left; }
+.mie-dialog.record-inspector {
+  width: min(820px, calc(100vw - 32px)); max-height: calc(100dvh - 48px);
+  padding: 0; display: none; flex-direction: column; overflow: hidden;
+}
+.mie-dialog.record-inspector[open] { display: flex; }
+.record-inspector > h2 { margin: 0; padding: 20px 56px 4px 22px; overflow-wrap: anywhere; }
+.record-inspector .inspector-kicker { margin: 0; padding: 0 22px 12px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.record-inspector .inspector-close {
+  position: absolute; top: 12px; right: 12px; width: 36px; height: 36px; padding: 0;
+  font-size: 22px; line-height: 1; border-radius: 50%; background: none; border: 1px solid transparent; color: var(--text-dim);
+}
+.record-inspector .inspector-close:hover { color: var(--text); border-color: var(--border); }
+.record-inspector .inspector-body { flex: 1 1 auto; min-height: 120px; overflow-y: auto; padding: 8px 22px 16px; overscroll-behavior: contain; }
+.record-inspector .inspector-foot { margin: 0; padding: 12px 22px; border-top: 1px solid var(--border); justify-content: flex-end; }
+.inspector-section { padding: 12px 0; border-bottom: 1px solid rgba(146, 156, 255, 0.08); }
+.inspector-section:last-child { border-bottom: none; }
+.inspector-section h3 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-dim); }
+.inspector-section .kv { grid-template-columns: minmax(120px, 190px) minmax(0, 1fr); }
+.inspector-list { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
+.inspector-list li { overflow-wrap: anywhere; }
+.inspector-list .badge { margin-left: 6px; }
+.inspector-json { margin-top: 8px; }
+.inspector-json pre {
+  max-height: 280px; overflow: auto; margin: 8px 0 0; padding: 10px; font-size: 12px;
+  background: rgba(0, 0, 0, 0.25); border: 1px solid var(--border); border-radius: var(--radius-sm); white-space: pre-wrap; word-break: break-word;
+}
+@media (max-width: 560px) {
+  .mie-dialog.record-inspector {
+    width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; border-radius: 0; border: none;
+  }
+  .record-inspector > h2 { padding: 16px 52px 4px 16px; }
+  .record-inspector .inspector-kicker, .record-inspector .inspector-body, .record-inspector .inspector-foot { padding-left: 16px; padding-right: 16px; }
+  .inspector-section .kv { grid-template-columns: minmax(0, 1fr); gap: 0 0; }
+  .inspector-section .kv dt { margin-top: 8px; }
+  .record-inspector .inspector-foot > * { flex: 1 1 auto; text-align: center; }
+}
