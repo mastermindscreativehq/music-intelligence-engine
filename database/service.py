@@ -1263,6 +1263,9 @@ class PersistenceService(VaultStoreMixin, AuthStoreMixin):
                     error_message = excluded.error_message,
                     started_at = excluded.started_at,
                     completed_at = excluded.completed_at
+                -- A reservation an admin settled is final: a late
+                -- worker write never overwrites the verified count.
+                WHERE discovery_jobs.status <> 'settled'
                 """,
                 (str(report["run_id"]),
                  str(report.get("organization_type") or "dj"),
@@ -1403,6 +1406,113 @@ class PersistenceService(VaultStoreMixin, AuthStoreMixin):
                 "WHERE identity_key=?",
                 (_dumps(meta), utc_now_iso(), identity_key))
             return cur.rowcount > 0
+
+    # -- Radio Station Intelligence v2 ---------------------------------------
+
+    def set_station_assessment(self, identity_key: str, assessment: dict,
+                               status: str, assessed_at: str) -> bool:
+        """Write ONLY the assessment columns (no fact is touched)."""
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE stations SET intelligence_assessment=?, "
+                "assessment_status=?, assessed_at=? WHERE identity_key=?",
+                (_dumps(assessment), status, assessed_at, identity_key))
+            return cur.rowcount > 0
+
+    def set_station_meta_key(self, identity_key: str, key: str,
+                             value: dict | None) -> bool:
+        """Read-modify-write one ``raw_metadata`` key (None removes it)."""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT raw_metadata FROM stations WHERE identity_key=?",
+                (identity_key,)).fetchone()
+            if row is None:
+                return False
+            meta = _loads(row["raw_metadata"], default={})
+            if not isinstance(meta, dict):
+                meta = {}
+            if value is None:
+                meta.pop(key, None)
+            else:
+                meta[key] = value
+            cur = self._conn.execute(
+                "UPDATE stations SET raw_metadata=?, last_stored_at=? "
+                "WHERE identity_key=?",
+                (_dumps(meta), utc_now_iso(), identity_key))
+            return cur.rowcount > 0
+
+    def list_station_assessment_rows(self, limit: int = 5000) -> list[dict]:
+        """Every station row (decoded) for reassessment and admin queues."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM stations ORDER BY identity_key LIMIT ?",
+                (int(limit),)).fetchall()
+        out = []
+        for row in rows:
+            data = self._station_from_row(row)
+            keys = row.keys()
+            data["visibility_tier"] = (row["visibility_tier"]
+                                       if "visibility_tier" in keys else None)
+            data["assigned_user_id"] = (row["assigned_user_id"]
+                                        if "assigned_user_id" in keys else None)
+            out.append(data)
+        return out
+
+    def record_serpapi_usage(self, row: dict) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO serpapi_usage (usage_id, occurred_at, day, "
+                "category, run_id, query_hash, rotation_cell, attempt, "
+                "outcome, http_status, error_kind) VALUES "
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (row["usage_id"], row["occurred_at"], row["day"],
+                 row["category"], row.get("run_id"), row["query_hash"],
+                 row.get("rotation_cell"), int(row.get("attempt") or 0),
+                 row["outcome"], row.get("http_status"),
+                 row.get("error_kind")))
+
+    def serpapi_usage_summary(self, since_day: str) -> dict:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT day, category, outcome, COUNT(*) AS n "
+                "FROM serpapi_usage WHERE day >= ? "
+                "GROUP BY day, category, outcome ORDER BY day",
+                (since_day,)).fetchall()
+        return _usage_summary([dict(r) for r in rows])
+
+    def serpapi_cells_last_used(self) -> dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT rotation_cell, MAX(occurred_at) AS last "
+                "FROM serpapi_usage WHERE rotation_cell IS NOT NULL "
+                "GROUP BY rotation_cell").fetchall()
+        return {r["rotation_cell"]: r["last"] for r in rows}
+
+    def get_serpapi_cache(self, cache_key: str, now_iso: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM serpapi_query_cache WHERE cache_key=? "
+                "AND expires_at > ?", (cache_key, now_iso)).fetchone()
+        if not row:
+            return None
+        return {"cache_key": row["cache_key"], "query": row["query"],
+                "params": _loads(row["params"], default={}),
+                "results": _loads(row["results"], default=[]),
+                "fetched_at": row["fetched_at"],
+                "expires_at": row["expires_at"]}
+
+    def put_serpapi_cache(self, entry: dict) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO serpapi_query_cache (cache_key, query, params, "
+                "results, fetched_at, expires_at) VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(cache_key) DO UPDATE SET query=excluded.query, "
+                "params=excluded.params, results=excluded.results, "
+                "fetched_at=excluded.fetched_at, "
+                "expires_at=excluded.expires_at",
+                (entry["cache_key"], entry["query"], _dumps(entry["params"]),
+                 _dumps(entry["results"]), entry["fetched_at"],
+                 entry["expires_at"]))
 
     def set_station_overrides(self, identity_key: str,
                               overrides: dict | None) -> bool:
@@ -2482,6 +2592,13 @@ class PersistenceService(VaultStoreMixin, AuthStoreMixin):
             "first_stored_at": row["first_stored_at"],
             "last_stored_at": row["last_stored_at"],
         }
+        keys = row.keys()
+        if "intelligence_assessment" in keys:
+            raw_assessment = row["intelligence_assessment"]
+            data["intelligence_assessment"] = (
+                _loads(raw_assessment, default={}) if raw_assessment else None)
+            data["assessment_status"] = row["assessment_status"]
+            data["assessed_at"] = row["assessed_at"]
         return data
 
     @staticmethod
@@ -2522,6 +2639,25 @@ def _loads(raw, default=None):
         return json.loads(raw)
     except (TypeError, ValueError):
         return [] if default is None else default
+
+
+def _usage_summary(rows: list[dict]) -> dict:
+    """Group serpapi_usage counts into per-day / per-category totals.
+
+    ``live_attempts`` (live_ok + live_error + retry) is what MIE counts as
+    spend; ``cache_hits`` cost nothing.
+    """
+    by_day: dict[str, dict] = {}
+    totals: dict[str, dict] = {}
+    for row in rows:
+        day, cat, outcome = row["day"], row["category"], row["outcome"]
+        n = int(row["n"])
+        for bucket in (by_day.setdefault(day, {}).setdefault(cat, {}),
+                       totals.setdefault(cat, {})):
+            bucket[outcome] = bucket.get(outcome, 0) + n
+            if outcome != "cache_hit":
+                bucket["live_attempts"] = bucket.get("live_attempts", 0) + n
+    return {"by_day": by_day, "month_to_date": totals}
 
 
 def _like_escape(text: str) -> str:

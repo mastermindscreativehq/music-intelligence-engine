@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 
 from crawler.pages import ParsedPage
 from crawler.urls import canonical_domain, is_individual_contact_route
+from discovery.models import utc_now_iso
 
 from discovery.radio.schema import (
     EnrichedContact,
@@ -354,6 +355,32 @@ def build_intelligence_record(
     detected_formats, _ = detect_formats(all_texts)
     carried_format = [station["format"]] if station.get("format") else []
     record.formats = list(dict.fromkeys(carried_format + detected_formats))
+
+    # Per-page provenance for genres/formats: which fetched station pages
+    # each value was actually observed on (exact page URLs, observed now).
+    # The assessment stage needs this to tell a verified genre (seen on the
+    # station's own pages) from a keyword guess; the search query's genre is
+    # never a source.
+    observed = utc_now_iso()
+    genre_sources: dict[str, list[dict]] = {}
+    format_sources: dict[str, list[dict]] = {}
+    for page in pages:
+        if not (page.text or "").strip() or not getattr(page, "url", None):
+            continue
+        page_genres, _ = detect_genres([page.text])
+        page_formats, _ = detect_formats([page.text])
+        for target, values in ((genre_sources, page_genres),
+                               (format_sources, page_formats)):
+            for value in values:
+                entries = target.setdefault(value, [])
+                if all(e["source_url"] != page.url for e in entries):
+                    entries.append({"source_url": page.url,
+                                    "page_title": page.title or "",
+                                    "observed_at": observed})
+    if genre_sources:
+        record.raw_metadata["genre_sources"] = genre_sources
+    if format_sources:
+        record.raw_metadata["format_sources"] = format_sources
 
     record.market_area = extract_market(texts) or station.get("market_area")
     record.language = station.get("language")

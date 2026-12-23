@@ -117,6 +117,12 @@ class RadioDiscoveryEngine:
         )
         self.config = config or EngineConfig()
         self.log = event_logger or logger
+        # Optional radio-job controls (rotation): explicit query list, and
+        # canonical domains already stored with a FRESH assessment, which
+        # are not fetched again (saves HTTP work; SerpAPI cost is unchanged).
+        self.query_override: list[str] | None = None
+        self.skip_domains: set[str] = set()
+        self.skipped_known: list[str] = []
 
     # ------------------------------------------------------------------ run
 
@@ -124,7 +130,8 @@ class RadioDiscoveryEngine:
         result = DiscoveryResult(
             request=request.to_dict(), queries=[])
         try:
-            queries = build_radio_queries(request)
+            queries = (list(self.query_override) if self.query_override
+                       else build_radio_queries(request))
             result.queries = queries
             ev.log_event(
                 self.log, ev.EVENT_DISCOVERY_STARTED,
@@ -220,6 +227,10 @@ class RadioDiscoveryEngine:
             ev.log_event(self.log, ev.EVENT_URL_NORMALIZED,
                          url=candidate.url, normalized=normalized)
             key = canonical_domain(normalized)
+            if key in self.skip_domains:
+                if key not in self.skipped_known:
+                    self.skipped_known.append(key)
+                continue
             groups.setdefault(key, []).append((candidate, normalized))
         return dict(list(groups.items())[: request.limit])
 

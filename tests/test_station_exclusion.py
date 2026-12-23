@@ -24,6 +24,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from backend.routes import dispatch
 from tests.entitlement_helpers import as_operator, operator_headers
@@ -776,11 +777,13 @@ class ApplyScriptTests(_ScriptBase):
 # Provenance pin for the operator audit report that produced the 46 exclusion
 # decisions (decision_source "requalify-full-v2.json" in the stored markers).
 # The report is never copied into the repository. When it is present, it is
-# used only after its SHA-256 matches this pin. None means "not pinned yet":
-# a present but unpinned report is refused, never trusted.
+# used only after its SHA-256 matches this pin. The operator confirmed the
+# original file (generated 2026-09-30T18:20:34+00:00) on 2026-12-22. None would
+# mean "not pinned": a present but unpinned report is refused, never trusted.
 REQUALIFY_REPORT_NAME = "requalify-full-v2.json"
 REQUALIFY_REPORT_PATH = Path(__file__).resolve().parents[1] / REQUALIFY_REPORT_NAME
-REQUALIFY_REPORT_SHA256: str | None = None
+REQUALIFY_REPORT_SHA256: str | None = (
+    "e49031c807406f674aea7da4ed01ecd6462c23545658fe7c91701174bf4a0dc2")
 
 
 def _verified_report_path(path=REQUALIFY_REPORT_PATH,
@@ -835,13 +838,20 @@ class ReportPinTests(unittest.TestCase):
             _verified_report_path(self.report, "0" * 64)
 
     def test_unpinned_present_report_is_refused(self):
-        with self.assertRaises(AssertionError):
-            _verified_report_path(self.report, None)
+        # With no module pin to fall back on, "present" is not enough.
+        with mock.patch(f"{__name__}.REQUALIFY_REPORT_SHA256", None):
+            with self.assertRaisesRegex(AssertionError, "not pinned"):
+                _verified_report_path(self.report, None)
 
-    def test_module_pin_is_unset_until_provenance_is_established(self):
-        # Documents the current state. Set the constant only from a hash
-        # computed on the original file.
-        self.assertIsNone(REQUALIFY_REPORT_SHA256)
+    def test_module_pin_is_the_established_provenance_hash(self):
+        # Provenance is established: the pin is the hash computed on the
+        # original, operator-confirmed file. Changing it needs a new audit.
+        self.assertEqual(
+            REQUALIFY_REPORT_SHA256,
+            "e49031c807406f674aea7da4ed01ecd6462c23545658fe7c91701174bf4a0dc2")
+        # The default (module) pin is enforced: any other content is refused.
+        with self.assertRaisesRegex(AssertionError, "SHA-256 mismatch"):
+            _verified_report_path(self.report)
 
 
 class AuditedAllowlistTests(unittest.TestCase):

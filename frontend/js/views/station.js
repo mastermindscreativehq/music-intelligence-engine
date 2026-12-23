@@ -482,9 +482,13 @@ function keyContactCard(contact, payload, identityKey, basket, onStagedChange) {
   const relevance = contact.relevance || null;
   const selectable = contactActionable(contact);
 
+  // The backend's evidence_state decides the wording: with assessment
+  // enforcement on, only an assessment-VERIFIED contact is called verified.
+  const emailVerified = !contact.evidence_state || contact.evidence_state === "VERIFIED";
   const routeStatus = email
     ? el("span", { class: "route-status ok" },
-      "Verified email · ", el("strong", {}, email))
+      emailVerified ? "Verified email · " : "Email found (not yet verified) · ",
+      el("strong", {}, email))
     : best
       ? el("span", { class: "route-status ok" },
         "Reachable via ", el("strong", {},

@@ -508,7 +508,35 @@ class HangingSiteResilienceTests(unittest.TestCase):
                     website="https://slow.org/"),
             fetcher=fetcher, fetch_timeout=0.4, record_budget=5.0)
         self.assertIn("slow.org", out.reason)
-        self.assertIn("0.4s", out.reason)
+        self.assertIn("limit of 0.4s", out.reason)
+        self.assertTrue(any("fetch_timeout" in e for e in out.errors))
+
+    def test_reason_names_the_limit_even_when_the_wait_overshoots(self):
+        """Deterministic stand-in for a loaded machine: the cap fires, but the
+        watcher thread wakes late so the measured wait overshoots 0.4s. The
+        reason must still name the configured limit, not just the wait."""
+        real_fetch_within = requalify_mod.fetch_within
+
+        def late_wake(*args, **kwargs):
+            got = real_fetch_within(*args, **kwargs)
+            self.assertTrue(got.timed_out)
+            return requalify_mod.BoundedFetch(timed_out=True,
+                                              waited=got.waited + 1.0)
+
+        fetcher = HangingFetcher(hang_urls={"https://slow.org/"})
+        original = requalify_mod.fetch_within
+        requalify_mod.fetch_within = late_wake
+        try:
+            out = requalify_record(
+                station(station_id="domain:slow.org", domain="slow.org",
+                        website="https://slow.org/"),
+                fetcher=fetcher, fetch_timeout=0.4, record_budget=5.0)
+        finally:
+            requalify_mod.fetch_within = original
+        self.assertEqual(out.proposed_kind, "fetch_timeout")
+        self.assertEqual(out.proposed_verdict, "needs_review")
+        self.assertIn("limit of 0.4s", out.reason)
+        self.assertNotIn("gave up after 0.4s", out.reason)  # wait overshot
         self.assertTrue(any("fetch_timeout" in e for e in out.errors))
 
     def test_record_budget_caps_total_time_including_subpages(self):

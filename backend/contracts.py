@@ -122,6 +122,8 @@ def station_summary(row: dict) -> dict:
         row.get("city"), row.get("market_area"),
         row.get("last_verified_at"))
     summary["research_status"] = derive_station_research_status(row)
+    summary["verification_status"] = derive_verification_status(row)
+    summary["exceptional_release"] = _exceptional_release_active(row)
     summary["links"] = {
         "self": f"/api/v1/stations/{row['identity_key']}",
         "intelligence": f"/api/v1/stations/{row['identity_key']}/intelligence",
@@ -130,18 +132,44 @@ def station_summary(row: dict) -> dict:
     return summary
 
 
+def _exceptional_release_active(row: dict) -> bool:
+    meta = row.get("raw_metadata")
+    marker = meta.get("exceptional_release") if isinstance(meta, dict) else None
+    return bool(isinstance(marker, dict) and marker.get("active"))
+
+
+def derive_verification_status(row: dict) -> str:
+    """Station identity claim status from the stored assessment.
+
+    ``VERIFIED`` / ``FOUND_UNVERIFIED`` / ``NEEDS_REVIEW`` / ``REJECTED``, or
+    ``NOT_ASSESSED`` before the assessment stage has run for this record.
+    """
+    status = row.get("assessment_status")
+    return status if isinstance(status, str) and status else "NOT_ASSESSED"
+
+
 def derive_station_research_status(row: dict) -> str:
     """Plain-language research status for a station row.
 
-    - ``verified`` — the station passed verification (status ``verified``,
-      or a high confidence score with a source-backed URL set).
+    - ``verified`` — the station passed verification.
     - ``partially_researched`` — some source-backed facts exist, but the
       picture is incomplete (enrichment never erases previously stored facts).
     - ``needs_research`` — public evidence is still to be gathered.
+
+    With ``MIE_RADIO_ASSESSMENT_ENFORCE`` on, ``verified`` requires the
+    stored assessment's station-identity claim to be VERIFIED; a confidence
+    score can never produce it. In shadow mode (the default until the
+    reassessment report has been reviewed) the legacy rule below applies
+    unchanged, so no existing badge changes silently.
     """
     has_grounding = bool(row.get("source_urls") or row.get("genres")
                          or row.get("formats") or row.get("description")
                          or row.get("raw_metadata"))
+    from discovery.radio.reassess import enforcement_enabled
+    if enforcement_enabled():
+        if row.get("assessment_status") == "VERIFIED":
+            return "verified"
+        return "partially_researched" if has_grounding else "needs_research"
     if row.get("status") == "verified" or (
             (row.get("confidence_score") or 0) >= 0.7 and has_grounding):
         return "verified"
@@ -188,6 +216,16 @@ def _public_raw_metadata(meta: object) -> dict:
         return meta
     public = {key: value for key, value in meta.items()
               if key != _OPERATOR_OVERRIDES_KEY}
+    # Admin review / exceptional-release markers: publish the fact, never
+    # the reviewer's identity or free-text reason (audit log keeps those).
+    review = public.get("review")
+    if isinstance(review, dict):
+        public["review"] = {k: review.get(k) for k in ("decision", "at")}
+    marker = public.get("exceptional_release")
+    if isinstance(marker, dict):
+        public["exceptional_release"] = {
+            k: marker.get(k) for k in ("active", "tier", "released_at",
+                                       "failed_rules")}
     return public
 
 
@@ -208,6 +246,8 @@ def station_detail(row: dict) -> dict:
         row.get("city"), row.get("market_area"),
         row.get("last_verified_at"))
     detail["research_status"] = derive_station_research_status(row)
+    detail["verification_status"] = derive_verification_status(row)
+    detail["exceptional_release"] = _exceptional_release_active(row)
     detail["links"] = {
         "self": f"/api/v1/stations/{row['identity_key']}",
         "intelligence": f"/api/v1/stations/{row['identity_key']}/intelligence",
@@ -363,6 +403,7 @@ def intelligence_payload(station: dict, emails: list[dict],
                          submission: dict | None,
                          fetches: list[dict] | None = None) -> dict:
     """Full intelligence view with an explicit FACT/INFERENCE/UNKNOWN map."""
+    contacts = with_contact_claims(station, contacts)
     inferred: list[str] = []
     if submission and isinstance(submission.get("methods"), dict) \
             and submission["methods"].get("methods"):
@@ -413,6 +454,7 @@ def intelligence_payload(station: dict, emails: list[dict],
 
 def contacts_payload(station: dict, contacts: list[dict],
                      submission: dict | None) -> dict:
+    contacts = with_contact_claims(station, contacts)
     raw_pages = _raw_useful_pages(station)
     useful_pages = [_useful_page_view(p) for p in raw_pages]
     submission_status, submission_status_reason, best_action = \
@@ -623,7 +665,46 @@ def _useful_page_view(page: dict) -> dict:
     return view
 
 
+def with_contact_claims(station: dict, contacts: list[dict]) -> list[dict]:
+    """Copies of ``contacts`` carrying their stored assessment claim status.
+
+    Adds ``verification_status`` / ``verification_stale`` /
+    ``verification_reasons`` (or ``NOT_ASSESSED``). Evidence-only: nothing
+    here changes a status, it only reports what the assessment recorded.
+    """
+    assessment = station.get("intelligence_assessment")
+    claims = []
+    if isinstance(assessment, dict):
+        claims = (assessment.get("claims") or {}).get("contacts") or []
+    by_uid = {c.get("contact_uid"): c for c in claims
+              if isinstance(c, dict) and c.get("contact_uid")}
+    by_value = {str(c.get("value") or "").lower(): c for c in claims
+                if isinstance(c, dict) and c.get("value")}
+    out = []
+    for contact in contacts or []:
+        view = dict(contact)
+        claim = by_uid.get(contact.get("contact_uid")) or by_value.get(
+            str(contact.get("email") or contact.get("phone") or "").lower())
+        if claim is None:
+            view["verification_status"] = "NOT_ASSESSED"
+            view["verification_stale"] = False
+            view["verification_reasons"] = []
+        else:
+            view["verification_status"] = claim.get("status")
+            view["verification_stale"] = bool(claim.get("stale"))
+            view["verification_reasons"] = list(claim.get("reasons") or [])
+        out.append(view)
+    return out
+
+
 def _contact_evidence_state(contact: dict) -> str:
+    from discovery.radio.reassess import enforcement_enabled
+    if enforcement_enabled():
+        if contact.get("verification_status") == "VERIFIED" \
+                and not contact.get("verification_stale"):
+            return "VERIFIED"
+        return "EVIDENCE-BACKED" if (contact.get("email")
+                                     or contact.get("phone")) else "DISCOVERED"
     if contact.get("email"):
         return "VERIFIED"
     if contact.get("phone"):

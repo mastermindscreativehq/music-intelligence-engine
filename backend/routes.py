@@ -271,6 +271,26 @@ ROUTE_TABLE = (
      "/api/v1/admin/discovery/jobs", ("limit",)),
     ("GET", re.compile(r"^/api/v1/admin/discovery/jobs/(?P<run_id>job_[0-9a-f]+)$"),
      "/api/v1/admin/discovery/jobs/{run_id}", ()),
+    ("GET", re.compile(r"^/api/v1/admin/discovery/reservations$"),
+     "/api/v1/admin/discovery/reservations", ("limit",)),
+    ("POST", re.compile(r"^/api/v1/admin/discovery/reservations/(?P<run_id>job_[0-9a-f]+)/settle$"),
+     "/api/v1/admin/discovery/reservations/{run_id}/settle", ()),
+    # Radio Station Intelligence v2 (admin session; writes audited).
+    ("GET", re.compile(r"^/api/v1/admin/serpapi/usage$"),
+     "/api/v1/admin/serpapi/usage", ("account",)),
+    ("GET", re.compile(r"^/api/v1/admin/stations/queue$"),
+     "/api/v1/admin/stations/queue", ("state", "limit", "offset")),
+    ("GET", re.compile(r"^/api/v1/admin/stations/(?P<key>[^/]+)/assessment$"),
+     "/api/v1/admin/stations/{key}/assessment", ()),
+    ("POST", re.compile(r"^/api/v1/admin/stations/(?P<key>[^/]+)/reassess$"),
+     "/api/v1/admin/stations/{key}/reassess", ()),
+    ("POST", re.compile(r"^/api/v1/admin/stations/(?P<key>[^/]+)/reject$"),
+     "/api/v1/admin/stations/{key}/reject", ()),
+    ("POST", re.compile(r"^/api/v1/admin/stations/(?P<key>[^/]+)/approve$"),
+     "/api/v1/admin/stations/{key}/approve", ()),
+    # Scheduled radio rotation (automation token).
+    ("POST", re.compile(r"^/api/v1/discovery/radio/rotation$"),
+     "/api/v1/discovery/radio/rotation", ()),
 )
 
 
@@ -1257,9 +1277,72 @@ def _handle(service, method: str, match: re.Match, params: dict,
                 service, actor, _parse_json_body(body), submit))
         return 200, success_body(admin_ops.list_jobs(service, flat))
 
+    if path == "/api/v1/admin/discovery/reservations":
+        _require_admin(service, headers)
+        return 200, success_body(admin_ops.reservations(service, flat))
+
+    if path.startswith("/api/v1/admin/discovery/reservations/"):
+        actor = _require_admin(service, headers)
+        return 200, success_body(admin_ops.settle_reservation(
+            service, actor, match.group("run_id"),
+            _parse_json_body(body) if body else {}))
+
     if path.startswith("/api/v1/admin/discovery/jobs/"):
         _require_admin(service, headers)
         return 200, success_body(admin_ops.get_job(service, match.group("run_id")))
+
+    if path == "/api/v1/admin/serpapi/usage":
+        _require_admin(service, headers)
+        return 200, success_body(admin_ops.serpapi_usage(service, flat))
+
+    if path == "/api/v1/admin/stations/queue":
+        _require_admin(service, headers)
+        return 200, success_body(admin_ops.station_queue(service, flat))
+
+    if path.startswith("/api/v1/admin/stations/") and path.endswith("/assessment"):
+        _require_admin(service, headers)
+        return 200, success_body(admin_ops.station_assessment(
+            service, match.group("key")))
+
+    if path.startswith("/api/v1/admin/stations/") and method == "POST":
+        actor = _require_admin(service, headers)
+        action = path.rsplit("/", 1)[-1]
+        op = {"reassess": admin_ops.station_reassess,
+              "reject": admin_ops.station_reject,
+              "approve": admin_ops.station_approve}[action]
+        return 200, success_body(op(service, actor, match.group("key"),
+                                    _parse_json_body(body) if body else {}))
+
+    if path == "/api/v1/discovery/radio/rotation":
+        if not _automation_token_ok(headers):
+            return 401, error_body(
+                "unauthorized",
+                "an Authorization: Bearer token matching MIE_AUTOMATION_TOKEN "
+                "is required for automation endpoints")
+        user = _get_current_user(service, headers)
+        if user is not None and not user.get("is_admin"):
+            raise Forbidden("admin access required")
+        if discovery_scheduler is None:
+            return 503, error_body("discovery_scheduler_unavailable",
+                                   "this server has no background discovery worker")
+        payload = _parse_json_body(body) if body else {}
+        max_jobs = payload.get("max_jobs")
+        if max_jobs is not None and (not isinstance(max_jobs, int)
+                                     or isinstance(max_jobs, bool)
+                                     or max_jobs < 1):
+            raise ValueError("max_jobs must be a positive integer")
+        from discovery.radio.rotation import submit_rotation
+        from discovery.spend import SpendCapExceeded
+        try:
+            result = submit_rotation(service, discovery_scheduler.submit,
+                                     max_jobs=max_jobs)
+        except SpendCapExceeded as exc:
+            return 429, error_body("spend_cap_reached", str(exc))
+        if not result["submitted"]:
+            return 429, error_body(
+                "spend_cap_reached",
+                result.get("refused") or "no rotation job could be queued")
+        return 202, success_body(result)
 
     if path == "/api/v1/discovery/jobs":
         if method != "POST":

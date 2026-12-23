@@ -32,6 +32,20 @@ _BROWSE_COLUMNS = {
 }
 
 
+class ReservationSettlementError(Exception):
+    """A settlement was refused. ``code``: not_found | already_finished |
+    invalid_count | invalid_reason | invalid_actor."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+SETTLED_STATUS = "settled"
+_BUDGET_COLUMNS = ("run_id, organization_type, provider, status, queries_run, "
+                   "started_at, completed_at")
+
+
 def _json_list(value):
     if isinstance(value, list):
         return value
@@ -203,6 +217,63 @@ class VaultStoreMixin:
         marks = ",".join([ph] * len(target_ids))
         return self._auth_write(f"UPDATE {table} SET {', '.join(sets)} WHERE {key} IN ({marks})", (*values, *target_ids))
 
+    # -- radio intelligence: release gate helpers ----------------------------
+    #
+    # ``_auth_*`` based, so they join ``privileged_transaction()``: a release
+    # marker and its audit row commit together or not at all.
+
+    def _json_param(self) -> str:
+        ph = self._AUTH_PLACEHOLDER
+        return f"{ph}::jsonb" if getattr(self, "_is_postgres", False) else ph
+
+    @staticmethod
+    def _as_json(value, default):
+        if isinstance(value, (dict, list)):
+            return value
+        if isinstance(value, str) and value:
+            try:
+                return json.loads(value)
+            except (TypeError, ValueError):
+                return default
+        return default
+
+    def vault_station_evidence(self, record_ids):
+        """``{identity_key: {"raw_metadata", "intelligence_assessment"}}``."""
+        if not record_ids:
+            return {}
+        table, key = self._vault_table("stations")
+        ph = self._AUTH_PLACEHOLDER
+        marks = ",".join([ph] * len(record_ids))
+        rows = self._auth_read_all(
+            f"SELECT {key} AS record_id, raw_metadata, intelligence_assessment "
+            f"FROM {table} WHERE {key} IN ({marks})", tuple(record_ids))
+        return {r["record_id"]: {
+            "raw_metadata": self._as_json(r.get("raw_metadata"), {}),
+            "intelligence_assessment": self._as_json(
+                r.get("intelligence_assessment"), None)} for r in rows}
+
+    def vault_set_station_meta_key(self, identity_key, meta_key, value):
+        """Set (or with ``None`` remove) one ``raw_metadata`` key."""
+        table, key = self._vault_table("stations")
+        ph = self._AUTH_PLACEHOLDER
+        row = self._auth_read_one(
+            f"SELECT raw_metadata FROM {table} WHERE {key}={ph}",
+            (identity_key,))
+        if row is None:
+            return 0
+        meta = self._as_json(row.get("raw_metadata"), {})
+        if not isinstance(meta, dict):
+            meta = {}
+        if value is None:
+            meta.pop(meta_key, None)
+        else:
+            meta[meta_key] = value
+        return self._auth_write(
+            f"UPDATE {table} SET raw_metadata={self._json_param()}, "
+            f"last_stored_at={ph} WHERE {key}={ph}",
+            (json.dumps(meta, ensure_ascii=False), utc_now_iso(),
+             identity_key))
+
     def admin_delete_record(self, category, record_id):
         """Delete one directory record through the ``_auth_*`` hooks.
 
@@ -331,3 +402,132 @@ class VaultStoreMixin:
                     except (TypeError, ValueError):
                         pass
         return rows, int(total)
+
+
+    # -- SerpAPI budget ledger & reservation settlement -----------------------
+    # Shared by SQLite and PostgreSQL (only the placeholder differs), so both
+    # backends run the SAME query and produce the same budget inputs.
+
+    def list_discovery_jobs_for_budget(self, *, started_since: str,
+                                       completed_since: str,
+                                       limit: int) -> list[dict]:
+        """Every ledger row the SerpAPI budget may need, newest first:
+
+        * rows started on/after ``started_since`` (daily and cycle usage);
+        * EVERY unfinished reservation (``completed_at IS NULL``), whatever
+          its age (stored as NULL or '') -- uncertain usage stays
+          counted until settled;
+        * finished rows whose ``completed_at`` is on/after ``completed_since``
+          (a run that started long before the window but finished inside it).
+
+        Timestamps are ISO-8601 TEXT, so the bounds are a lexical superset;
+        the exact rolling-window test happens in Python
+        (:func:`discovery.serpapi_budget.rolling_window`).
+        """
+        ph = self._AUTH_PLACEHOLDER
+        return self._auth_read_all(
+            f"SELECT {_BUDGET_COLUMNS} FROM discovery_jobs "
+            f"WHERE started_at >= {ph} OR completed_at IS NULL OR completed_at = '' "
+            f"OR completed_at >= {ph} "
+            f"ORDER BY started_at DESC, run_id DESC LIMIT {ph}",
+            (str(started_since), str(completed_since), int(limit)))
+
+    def list_unsettled_discovery_reservations(self, limit: int = 200
+                                              ) -> list[dict]:
+        """Unfinished reservations (no ``completed_at``), oldest first."""
+        ph = self._AUTH_PLACEHOLDER
+        return self._auth_read_all(
+            f"SELECT {_BUDGET_COLUMNS} FROM discovery_jobs "
+            f"WHERE (completed_at IS NULL OR completed_at = '') "
+            f"ORDER BY started_at ASC, run_id ASC LIMIT {ph}", (int(limit),))
+
+    def list_reservation_settlements(self, limit: int = 50) -> list[dict]:
+        ph = self._AUTH_PLACEHOLDER
+        return self._auth_read_all(
+            "SELECT * FROM discovery_reservation_settlements "
+            f"ORDER BY settled_at DESC, settlement_id DESC LIMIT {ph}",
+            (int(limit),))
+
+    def settle_discovery_reservation(self, run_id: str, *,
+                                     actual_requests: int, reason: str,
+                                     actor: dict,
+                                     settled_at: str | None = None) -> dict:
+        """Settle ONE unfinished reservation with an administrator-verified
+        actual search count. Never called automatically.
+
+        In one transaction: the ledger row becomes ``settled`` with
+        ``queries_run = actual_requests`` and ``completed_at = settled_at``
+        (so the verified usage stays in the rolling window for 168 hours
+        after settlement -- never less than it really was), an append-only
+        settlement record is written, and the admin audit log names the
+        administrator. Any failure rolls all three back.
+        """
+        if (not isinstance(actual_requests, int)
+                or isinstance(actual_requests, bool) or actual_requests < 0):
+            raise ReservationSettlementError(
+                "invalid_count", "actual_requests must be an integer >= 0")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ReservationSettlementError("invalid_reason",
+                                             "a reason is required")
+        email = str((actor or {}).get("email") or "").strip()
+        if not email:
+            raise ReservationSettlementError(
+                "invalid_actor", "an identified administrator is required")
+        ph = self._AUTH_PLACEHOLDER
+        when = settled_at or datetime.now(timezone.utc).isoformat(
+            timespec="microseconds")
+        with self.privileged_transaction():
+            row = self._auth_read_one(
+                f"SELECT {_BUDGET_COLUMNS} FROM discovery_jobs "
+                f"WHERE run_id={ph}", (str(run_id),))
+            if row is None:
+                raise ReservationSettlementError(
+                    "not_found", f"unknown discovery job {run_id!r}")
+            if row.get("completed_at"):
+                raise ReservationSettlementError(
+                    "already_finished",
+                    f"discovery job {run_id!r} is already finished "
+                    f"({row.get('status')}); only unfinished reservations "
+                    "can be settled")
+            reserved = int(row.get("queries_run") or 0)
+            if actual_requests > reserved:
+                raise ReservationSettlementError(
+                    "invalid_count",
+                    f"actual_requests {actual_requests} exceeds the "
+                    f"reservation of {reserved}; a run cannot issue more "
+                    "than it reserved, so verify the count and the run id")
+            changed = self._auth_write(
+                f"UPDATE discovery_jobs SET status={ph}, queries_run={ph}, "
+                f"completed_at={ph} WHERE run_id={ph} AND (completed_at IS NULL OR completed_at = '')",
+                (SETTLED_STATUS, actual_requests, when, str(run_id)))
+            if changed != 1:
+                raise ReservationSettlementError(
+                    "already_finished",
+                    f"discovery job {run_id!r} finished concurrently")
+            record = {
+                "settlement_id": "rst_" + uuid.uuid4().hex[:24],
+                "run_id": str(run_id),
+                "organization_type": str(row.get("organization_type") or ""),
+                "prior_status": str(row.get("status") or ""),
+                "started_at": str(row.get("started_at") or ""),
+                "reserved_requests": reserved,
+                "actual_requests": actual_requests,
+                "actor_id": (actor or {}).get("user_id"),
+                "actor_email": email,
+                "reason": reason.strip(),
+                "settled_at": when,
+            }
+            cols = list(record)
+            self._auth_write(
+                f"INSERT INTO discovery_reservation_settlements "
+                f"({', '.join(cols)}) VALUES ({', '.join([ph] * len(cols))})",
+                tuple(record[c] for c in cols))
+            self.record_admin_audit(
+                actor, "discovery.reservation.settle", "discovery_jobs",
+                str(run_id),
+                {"status": record["prior_status"],
+                 "reserved_requests": reserved, "completed_at": None},
+                {"status": SETTLED_STATUS, "actual_requests": actual_requests,
+                 "completed_at": when, "reason": record["reason"],
+                 "settlement_id": record["settlement_id"]})
+        return record

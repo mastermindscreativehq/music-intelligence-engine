@@ -46,6 +46,8 @@ from discovery.radio.selector import select_radio_discovery_provider
 
 from database.service import PersistenceService
 from stations.service import ingest_station_discovery
+# clear=True environments wipe the harness SerpAPI budget; restate it.
+from tests._db_safety import TEST_BUDGET_DEFAULTS
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 PAGES = FIXTURES / "pages"
@@ -313,7 +315,8 @@ class StationJobTests(unittest.TestCase):
             os.path.join(self._tmp.name, "mie.db"))
         self.web = _Web(pages=_station_pages())
         self._env = mock.patch.dict(
-            os.environ, {SERPAPI_API_KEY_ENV: SERPAPI_KEY}, clear=True)
+            os.environ, {SERPAPI_API_KEY_ENV: SERPAPI_KEY, **TEST_BUDGET_DEFAULTS},
+            clear=True)
         self._env.start()
 
     def tearDown(self):
@@ -446,7 +449,11 @@ class StationJobTests(unittest.TestCase):
         with mock.patch.dict(
                 discovery_jobs_mod._RUNNERS,
                 {"dj": _spy_dj, "radio": _spy_radio, "station": _spy_radio},
-                clear=True):
+                clear=True), \
+                mock.patch.dict(os.environ, {
+                    # Two full runs in one day; this test is about routing,
+                    # not the (default 8) daily limit.
+                    "MIE_SERPAPI_DAILY_REQUEST_BUDGET": "20"}):
             for org_type in ("radio", "station"):
                 with self.subTest(org_type=org_type):
                     report = run_discovery_job(
@@ -481,7 +488,9 @@ class StationJobTests(unittest.TestCase):
             return original(report)
 
         self.repo.record_discovery_job = _spy
-        with mock.patch.dict(os.environ, {}, clear=True):
+        # Explicit budget: the allowance must be known so the run reaches
+        # the provider check (it fails closed before that otherwise).
+        with mock.patch.dict(os.environ, dict(TEST_BUDGET_DEFAULTS), clear=True):
             with self.assertRaises(DiscoveryProviderNotConfigured):
                 run_discovery_job(
                     self.repo,

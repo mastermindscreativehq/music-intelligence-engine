@@ -29,6 +29,21 @@ _RESTRICTION_PATTERNS: dict[str, re.Pattern[str]] = {
     "postal_only": re.compile(r"(postal|physical)\s+(mail|copies)\s+only|by\s+mail\s+only", re.I),
     "no_drop_ins": re.compile(r"no\s+drop[- ]ins?", re.I),
     "review_window": re.compile(r"(allow|please allow|within)\s+\S*\s*(weeks?|days?)\s*(?:for|to)\s+(?:a\s+)?review", re.I),
+    # Genre restrictions and eligibility, captured verbatim (evidence_text)
+    # so a reviewer sees the station's own words; never inferred.
+    "genre_restriction": re.compile(
+        r"(?:we\s+(?:only\s+)?(?:play|accept|consider|feature)\s+(?:only\s+)?"
+        r"[a-z&/,\- ]{2,40}?\s+(?:music|submissions|artists|tracks)\b)|"
+        r"(?:(?:only|no)\s+[a-z&/\- ]{2,30}?\s+(?:music|submissions)\s+"
+        r"(?:accepted|please|will be considered))",
+        re.I),
+    "eligibility": re.compile(
+        r"(?:local|independent|unsigned|emerging|canadian|australian|"
+        r"irish|uk[- ]based|[a-z]+[- ]based)\s+artists?\s+only|"
+        r"(?:artists?|musicians?|bands?)\s+(?:must\s+be|who\s+are)\s+"
+        r"(?:based|located|living|from)\s+in\s+[A-Za-z ,]{2,40}|"
+        r"open\s+to\s+(?:local|independent|unsigned|emerging)\s+artists?",
+        re.I),
 }
 
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")

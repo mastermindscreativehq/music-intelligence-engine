@@ -14,6 +14,11 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
+# Import the DJ job runner BEFORE any test patches
+# ``discovery.djs.selector.select_djs_discovery_provider``: it binds that name
+# at import time, so a first import inside a patch would keep the Mock for
+# the rest of the process and silently break later DJ tests.
+import discovery.djs.jobs  # noqa: F401
 from backend.routes import dispatch
 from crawler.http import FetchResult
 from database.service import PersistenceService
@@ -143,7 +148,8 @@ class LedgerArithmeticTests(unittest.TestCase):
 
     def test_partly_spent_day_grants_the_remainder(self):
         self._seed(1, _now_iso(), 6)
-        self.assertEqual(reserve_budget(self.repo), 4)
+        self.assertEqual(reserve_budget(self.repo),
+                         SEARCH_REQUESTS_PER_UTC_DAY - 6)
 
     def test_spent_day_refuses(self):
         self._seed(1, _now_iso(), SEARCH_REQUESTS_PER_UTC_DAY)
@@ -160,7 +166,8 @@ class LedgerArithmeticTests(unittest.TestCase):
 
     def test_queued_reservation_counts_against_the_day(self):
         self._seed(1, _now_iso(), 6, provider=None)  # queued, provider unknown
-        self.assertEqual(reserve_budget(self.repo), 4)
+        self.assertEqual(reserve_budget(self.repo),
+                         SEARCH_REQUESTS_PER_UTC_DAY - 6)
 
     def test_utc_day_boundary_uses_utc(self):
         moment = datetime(2026, 11, 19, 23, 30, tzinfo=timezone.utc)
@@ -187,11 +194,12 @@ class SchedulerAndSyncTests(unittest.TestCase):
         # Do not start the worker: the queued row is what is under test.
         with mock.patch.object(DiscoveryJobScheduler, "_start"):
             self._spend(6)
-            # The first queued job reserves the remaining 4 requests, which
+            # The first queued job reserves the remaining requests, which
             # fills the day. A second job is refused before anything is queued.
             scheduler.submit(_run_id(1), "dj", {"query": "dj"}, _now_iso())
             queued = self.repo.get_discovery_job(_run_id(1))
-            self.assertEqual(queued["queries_run"], 4)
+            self.assertEqual(queued["queries_run"],
+                             SEARCH_REQUESTS_PER_UTC_DAY - 6)
             with self.assertRaises(SpendCapExceeded):
                 scheduler.submit(_run_id(2), "dj", {"query": "dj"}, _now_iso())
         self.assertIsNone(self.repo.get_discovery_job(_run_id(2)))

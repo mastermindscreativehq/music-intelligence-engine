@@ -11,11 +11,12 @@
 import { API_BASE_URL } from "./config.js";
 
 export class ApiError extends Error {
-  constructor(code, message, status) {
+  constructor(code, message, status, details) {
     super(message);
     this.name = "ApiError";
     this.code = code;
     this.status = status;
+    this.details = details;
   }
 }
 
@@ -206,6 +207,7 @@ async function requestOnce(path, params) {
       detail.code || "internal_error",
       detail.message || "unknown error",
       response.status,
+      detail.details,
     );
   } finally {
     clearTimeout(timer);
@@ -426,7 +428,22 @@ export const api = {
   // Admin-session discovery launcher: same job runner and SerpAPI budget as
   // the automation endpoint, attributed to the signed-in admin.
   launchDiscovery: (payload) => sendJson("POST", "/api/v1/admin/discovery/jobs", payload),
+  // Radio Station Intelligence v2: evidence assessment, review queue, budget.
+  serpapiUsage: (params) => request(API_BASE_URL + "/api/v1/admin/serpapi/usage", params),
+  stationQueue: (params) => request(API_BASE_URL + "/api/v1/admin/stations/queue", params),
+  stationAssessment: (key) =>
+    request(API_BASE_URL + `/api/v1/admin/stations/${encodeURIComponent(key)}/assessment`),
+  reassessStation: (key, payload) =>
+    sendJson("POST", `/api/v1/admin/stations/${encodeURIComponent(key)}/reassess`, payload || {}),
+  rejectStation: (key, payload) =>
+    sendJson("POST", `/api/v1/admin/stations/${encodeURIComponent(key)}/reject`, payload || {}),
+  approveStation: (key, payload) =>
+    sendJson("POST", `/api/v1/admin/stations/${encodeURIComponent(key)}/approve`, payload || {}),
   discoveryJobs: (params) => request(API_BASE_URL + "/api/v1/admin/discovery/jobs", params),
+  discoveryReservations: (params) =>
+    request(API_BASE_URL + "/api/v1/admin/discovery/reservations", params),
+  settleReservation: (runId, payload) =>
+    sendJson("POST", `/api/v1/admin/discovery/reservations/${encodeURIComponent(runId)}/settle`, payload),
   discoveryJob: (runId) =>
     request(API_BASE_URL + `/api/v1/admin/discovery/jobs/${encodeURIComponent(runId)}`),
   setAuthToken,
@@ -498,6 +515,7 @@ export async function send(path, init, params) {
       detail.code || "internal_error",
       detail.message || "unknown error",
       response.status,
+      detail.details,
     );
   } finally {
     clearTimeout(timer);

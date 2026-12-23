@@ -69,7 +69,7 @@ class DiscoveryJobScheduler:
             self._thread = thread
 
     def submit(self, run_id: str, org_type: str, config: dict,
-               started_at: str) -> None:
+               started_at: str, *, want: int | None = None) -> None:
         """Persist the queued row and hand the job to the worker.
 
         Runs synchronously but acts only as a tiny ledger write + queue push:
@@ -78,8 +78,9 @@ class DiscoveryJobScheduler:
         from discovery import spend
         # Reserve the run's search budget and persist the queued row under one
         # lock. SpendCapExceeded propagates before anything is queued.
-        with spend.LEDGER_LOCK:
-            budget = spend.reserve_budget(self._storage)
+        with spend.ledger_guard(self._storage):
+            budget = spend.reserve_budget(self._storage, category=org_type,
+                                          want=want)
             self._storage.record_discovery_job({
                 "run_id": run_id,
                 "organization_type": org_type,

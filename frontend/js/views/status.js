@@ -57,9 +57,32 @@ export function submissionStatusChip(status) {
   return chip(entry[0], entry[1]);
 }
 
+/* Evidence claim status (Radio Station Intelligence assessment). Only the
+ * assessment produces VERIFIED; an admin approval never does. */
+const CLAIM_STATUS_CHIP = {
+  VERIFIED: ["Verified", "status-verified"],
+  FOUND_UNVERIFIED: ["Found, unverified", "status-enriched"],
+  NEEDS_REVIEW: ["Needs review", "status-new"],
+  REJECTED: ["Rejected", "status-stale"],
+  NOT_FOUND: ["Not found", "status-unverified"],
+  NOT_ASSESSED: ["Not assessed", "status-unverified"],
+};
+
+export function claimStatusChip(status, stale) {
+  const entry = CLAIM_STATUS_CHIP[status] || CLAIM_STATUS_CHIP.NOT_ASSESSED;
+  return chip(stale ? `${entry[0]} (stale)` : entry[0],
+    stale ? "status-stale" : entry[1]);
+}
+
 /* Contact availability: a verified email decision-maker takes priority over
- * an official contact page, and both over "none found". */
+ * an official contact page, and both over "none found". With assessment
+ * enforcement on, the backend's evidence_state is VERIFIED only for an
+ * assessment-verified contact, so anything else reads "Contact found". */
 export function contactStatusChip(emailContact, contactPage) {
+  if (emailContact && emailContact.evidence_state
+      && emailContact.evidence_state !== "VERIFIED") {
+    return chip("Contact found", "status-enriched");
+  }
   if (emailContact) return chip("Verified contact", "status-verified");
   if (contactPage) return chip("Contact found", "status-enriched");
   return chip("No contact found", "status-stale");

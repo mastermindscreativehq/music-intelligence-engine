@@ -151,6 +151,8 @@ STATION_PAYLOAD_KEYS = {
     "social_urls", "source_urls", "discovered_at", "last_verified_at",
     "last_observed_at", "confidence_score", "confidence_reasons", "status",
     "raw_metadata", "first_stored_at", "last_stored_at",
+    # Radio Station Intelligence v2 (additive; migration 0022 / schema v21).
+    "intelligence_assessment", "assessment_status", "assessed_at",
 }
 
 CONTACT_PAYLOAD_KEYS = {

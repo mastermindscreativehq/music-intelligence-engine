@@ -22,9 +22,16 @@ import unittest
 from unittest import mock
 
 from auth.service import AuthService
+# Import before any test patches the provider selector: discovery.djs.jobs
+# binds select_djs_discovery_provider by name at import time, and the route
+# imports it lazily. A first import under the patch below would keep the mock
+# bound for every later test in the same process (seen as a DJ job that makes
+# no search requests at all in tests that run afterwards).
+import discovery.djs.jobs  # noqa: F401
 from backend.routes import dispatch
 from database.service import PersistenceService
 from djs import service as dj_service
+from tests._db_safety import TEST_BUDGET_DEFAULTS
 
 TOKEN = "AUTO-TEST-TOKEN-7f3a9c"
 SERP_KEY = "SERP-TEST-KEY-NOT-REAL-42"
@@ -33,6 +40,9 @@ ENV = {
     "MIE_AUTOMATION_TOKEN": TOKEN,
     "SERPAPI_API_KEY": SERP_KEY,
     "DJS_SEARCH_BASE_URL": "https://search.example.invalid",
+    # clear=True wipes the harness budget; the SerpAPI allowance fails closed
+    # without one, so the positive cases state it explicitly.
+    **TEST_BUDGET_DEFAULTS,
 }
 STATION_KEY = "domain:audit-radio.org"
 RECORD = {

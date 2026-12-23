@@ -363,7 +363,19 @@ def page_evidence_state(page: dict) -> str:
 
 
 def contact_evidence_state(contact: dict) -> str:
-    """A published email is verified evidence; anything weaker stays honest."""
+    """A published email is verified evidence; anything weaker stays honest.
+
+    With ``MIE_RADIO_ASSESSMENT_ENFORCE`` on, a contact is VERIFIED only when
+    the stored assessment verified it (``verification_status`` attached by
+    ``backend.contracts``) and that claim is not stale; publishing an email
+    alone is no longer enough.
+    """
+    from discovery.radio.reassess import enforcement_enabled
+    if enforcement_enabled():
+        if contact.get("verification_status") == "VERIFIED" \
+                and not contact.get("verification_stale"):
+            return VERIFIED
+        return DISCOVERED
     email = contact.get("email")
     if email:
         host = str(email).rsplit("@", 1)[-1] if "@" in str(email) else ""

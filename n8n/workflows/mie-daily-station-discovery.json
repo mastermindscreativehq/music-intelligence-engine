@@ -24,22 +24,8 @@
     },
     {
       "parameters": {
-        "mode": "runOnceForAllItems",
-        "jsCode": "// One item per station discovery job - append objects to 'jobs' to fan out.\n// organization_type 'radio' selects the station deep-research runner;\n// 'station' is accepted as an alias. Only shared DiscoveryRequest fields\n// are sent - the provider/API key stays server-side.\nconst jobs = [\n  { organization_type: 'radio', query: 'community radio station', station_type: 'community', country: 'United States', limit: 25 },\n  { organization_type: 'radio', query: 'public radio station', station_type: 'public', country: 'United States', limit: 25 },\n];\n\nreturn jobs.map((job) => ({ json: job }));"
-      },
-      "id": "a2b3c4d5-e6f7-4a8b-9c0d-1e2f3a4b5c6d",
-      "name": "Build station discovery job(s)",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
-      "position": [
-        340,
-        300
-      ]
-    },
-    {
-      "parameters": {
         "method": "POST",
-        "url": "={{ $env.MIE_BASE_URL }}/api/v1/discovery/jobs",
+        "url": "={{ $env.MIE_BASE_URL }}/api/v1/discovery/radio/rotation",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
@@ -51,33 +37,87 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify($json) }}",
+        "jsonBody": "{}",
         "options": {
-          "timeout": 30000
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
         }
       },
-      "id": "b3c4d5e6-f7a8-4b9c-0d1e-2f3a4b5c6d7e",
-      "name": "POST /api/v1/discovery/jobs",
+      "id": "a2b3c4d5-e6f7-4a8b-9c0d-1e2f3a4b5c6d",
+      "name": "POST /api/v1/discovery/radio/rotation",
+      "notes": "The server picks the next genre x country x station type x format x intent cells and queues one radio job per cell inside the radio share of the SerpAPI budget. Full response + neverError ONLY so 'Check rotation response' can separate a 429 budget/rate-limit refusal from real failures: every other status fails the execution there. Network errors and timeouts fail here (no continue-on-fail). Queries, budget and the API key stay server-side.",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        560,
+        340,
         300
       ]
     },
     {
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// The POST now submits and answers 202 immediately with a durable run_id;\n// the SerpAPI + enrichment work runs in the background on the server.\n// Normalize the submission envelope so the poll loop has a stable run_id\n// and an attempt counter.\nconst items = $input.all();\n\nreturn items.map((item) => {\n  const payload = item.json.data ?? item.json;\n  return {\n    json: {\n      attempt: 0,\n      run_id: payload.run_id ?? null,\n      organization_type: payload.organization_type ?? null,\n      status: payload.status ?? 'queued',\n      started_at: payload.started_at ?? null,\n    },\n  };\n});"
+        "jsCode": "// Classify the rotation POST response. The HTTP node returns the FULL\n// response and does not throw on an HTTP status (neverError) only so that this\n// node can tell an explicit budget/rate-limit refusal (429) apart from a real\n// failure:\n//   202  -> one item per queued run; the poll loop follows each job.\n//   429  -> one 'blocked' item: no discovery started (NOT a success).\n//   else -> throw: 401/403/404/5xx and anything unexpected fail the\n//           execution visibly.\n// Network errors and timeouts still throw in the HTTP node (no continue-on-\n// fail). Error text is redacted and truncated; headers are never read, so the\n// automation token can never reach the execution log.\nconst MAX_DETAIL = 300;\nfunction redact(text) {\n  return String(text ?? '')\n    .replace(/(bearer\\s+)[^\\s\"',;]+/gi, '$1[redacted]')\n    .replace(/((?:api[_-]?key|token|secret|password|authorization)[\"']?\\s*[:=]\\s*[\"']?)[^\\s\"',;&]+/gi, '$1[redacted]')\n    .replace(/[A-Za-z0-9_\\-+/=]{32,}/g, '[redacted]')\n    .slice(0, MAX_DETAIL);\n}\nfunction parseBody(body) {\n  if (typeof body === 'string') {\n    try { return JSON.parse(body); } catch (e) { return { raw: body }; }\n  }\n  return body && typeof body === 'object' ? body : {};\n}\nconst items = $input.all();\nif (items.length !== 1) {\n  throw new Error(`MIE radio rotation: expected one HTTP response, got ${items.length}`);\n}\nconst res = items[0].json || {};\nconst status = Number(res.statusCode);\nconst body = parseBody(res.body);\nconst err = body.error && typeof body.error === 'object' ? body.error : {};\nconst code = redact(err.code ?? 'unknown');\nconst message = redact(err.message ?? body.raw ?? res.statusMessage ?? '');\n\nif (status === 202) {\n  const runs = (body.data ?? body).submitted;\n  if (!Array.isArray(runs) || runs.length === 0) {\n    throw new Error('MIE radio rotation: HTTP 202 without any submitted run; failing instead of reporting a silent no-op');\n  }\n  console.log(`MIE radio rotation accepted: ${runs.length} run(s) queued`);\n  return runs.map((job) => ({\n    json: {\n      outcome: 'accepted',\n      attempt: 0,\n      run_id: job.run_id ?? null,\n      rotation_cell: job.cell ?? null,\n      organization_type: 'radio',\n      status: job.status ?? 'queued',\n      started_at: null,\n    },\n  }));\n}\n\nif (status === 429) {\n  console.warn(`MIE radio rotation BLOCKED (HTTP 429 ${code}): ${message} - no discovery was started`);\n  return [{\n    json: {\n      outcome: 'blocked',\n      http_status: 429,\n      error_code: code,\n      message,\n      discovery_started: false,\n    },\n  }];\n}\n\nconst HINTS = {\n  401: 'automation token rejected: check MIE_AUTOMATION_TOKEN in n8n and on the backend',\n  403: 'forbidden: the automation identity is not allowed to run the rotation',\n  404: 'endpoint not found: is the backend deployed with /api/v1/discovery/radio/rotation and is MIE_BASE_URL correct?',\n  500: 'backend server error',\n  502: 'bad gateway: backend unreachable behind the proxy',\n  503: 'backend unavailable (discovery scheduler not running?)',\n};\nconst label = Number.isFinite(status) ? `HTTP ${status}` : 'no HTTP status';\nconst hint = HINTS[status] || 'unexpected response';\nthrow new Error(`MIE radio rotation failed (${label}, ${code}): ${hint}. ${message}`.trim());"
       },
       "id": "c4d5e6f7-a8b9-4c0d-1e2f-3a4b5c6d7e8f",
-      "name": "Record submitted run_id",
+      "name": "Check rotation response",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
+      "position": [
+        560,
+        300
+      ],
+      "notes": "202 -> queued runs; 429 -> explicit 'blocked' outcome (no discovery); anything else throws and fails the execution."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.outcome }}",
+              "rightValue": "accepted",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "3c9e1a52-7d4b-4f0e-9b6a-2e8d5c1f4a70",
+      "name": "Rotation accepted?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
       "position": [
         780,
         300
       ]
+    },
+    {
+      "parameters": {},
+      "id": "4d0f2b63-8e5c-4a1f-8c7b-3f9e6d2a5b81",
+      "name": "Blocked: budget or rate limit (no discovery)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1000,
+        520
+      ],
+      "notes": "HTTP 429 from the rotation endpoint: the radio share of the SerpAPI budget (or the rate limit) prevented any job. Nothing was searched; this is not a successful discovery."
     },
     {
       "parameters": {
@@ -336,40 +376,18 @@
       "main": [
         [
           {
-            "node": "Build station discovery job(s)",
+            "node": "POST /api/v1/discovery/radio/rotation",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Build station discovery job(s)": {
+    "POST /api/v1/discovery/radio/rotation": {
       "main": [
         [
           {
-            "node": "POST /api/v1/discovery/jobs",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "POST /api/v1/discovery/jobs": {
-      "main": [
-        [
-          {
-            "node": "Record submitted run_id",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Record submitted run_id": {
-      "main": [
-        [
-          {
-            "node": "Wait 30s for background job",
+            "node": "Check rotation response",
             "type": "main",
             "index": 0
           }
@@ -486,6 +504,35 @@
         [
           {
             "node": "completed_with_failures (preserved)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check rotation response": {
+      "main": [
+        [
+          {
+            "node": "Rotation accepted?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rotation accepted?": {
+      "main": [
+        [
+          {
+            "node": "Wait 30s for background job",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Blocked: budget or rate limit (no discovery)",
             "type": "main",
             "index": 0
           }

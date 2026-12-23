@@ -231,6 +231,15 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
             raise ValueError("body must be a JSON object")
         return payload
 
+    async def _optional_json(request: Request) -> dict:
+        raw = await request.body()
+        if not raw:
+            return {}
+        payload = json.loads(raw.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("body must be a JSON object")
+        return payload
+
     @app.exception_handler(StationNotFound)
     async def _station_not_found(request: Request, exc: StationNotFound):
         return _json(404, error_body("station_not_found", str(exc)))
@@ -1233,6 +1242,97 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
         payload = await _json_request(request)
         return _json(202, success_body(admin_ops.launch_discovery(
             storage, actor, payload, scheduler.submit)))
+
+    # -- Radio Station Intelligence v2 (admin session; writes are audited) ---
+
+    @app.get("/api/v1/admin/serpapi/usage")
+    def admin_serpapi_usage(request: Request):
+        _require_admin(request)
+        return success_body(admin_ops.serpapi_usage(
+            storage, dict(request.query_params)))
+
+    @app.get("/api/v1/admin/stations/queue")
+    def admin_station_queue(request: Request):
+        _require_admin(request)
+        return success_body(admin_ops.station_queue(
+            storage, dict(request.query_params)))
+
+    @app.get("/api/v1/admin/stations/{key}/assessment")
+    def admin_station_assessment(key: str, request: Request):
+        _require_admin(request)
+        return success_body(admin_ops.station_assessment(storage, key))
+
+    @app.post("/api/v1/admin/stations/{key}/reassess")
+    async def admin_station_reassess(key: str, request: Request):
+        actor = _require_admin(request)
+        payload = await _optional_json(request)
+        return success_body(admin_ops.station_reassess(
+            storage, actor, key, payload))
+
+    @app.post("/api/v1/admin/stations/{key}/reject")
+    async def admin_station_reject(key: str, request: Request):
+        actor = _require_admin(request)
+        payload = await _optional_json(request)
+        return success_body(admin_ops.station_reject(
+            storage, actor, key, payload))
+
+    @app.post("/api/v1/admin/stations/{key}/approve")
+    async def admin_station_approve(key: str, request: Request):
+        actor = _require_admin(request)
+        payload = await _optional_json(request)
+        return success_body(admin_ops.station_approve(
+            storage, actor, key, payload))
+
+    # Scheduled radio rotation (n8n). Automation token only, like
+    # /discovery/jobs; each planned cell goes through the SAME scheduler and
+    # radio budget allocation. Never reachable by a free user.
+    @app.post("/api/v1/discovery/radio/rotation")
+    async def radio_rotation(request: Request):
+        if not _check_automation_auth(request):
+            return _json(401, error_body("unauthorized",
+                                         _AUTOMATION_401_MESSAGE))
+        user = _get_current_user(request)
+        if user is not None and not user.get("is_admin"):
+            return _json(403, error_body("forbidden", "admin access required"))
+        raw = await request.body()
+        payload = json.loads(raw.decode("utf-8")) if raw else {}
+        if not isinstance(payload, dict):
+            return _json(400, error_body("bad_request",
+                                         "body must be a JSON object"))
+        max_jobs = payload.get("max_jobs")
+        if max_jobs is not None and (not isinstance(max_jobs, int)
+                                     or isinstance(max_jobs, bool)
+                                     or max_jobs < 1):
+            return _json(400, error_body("bad_request",
+                                         "max_jobs must be a positive integer"))
+        from discovery.radio.rotation import submit_rotation
+        from discovery.spend import SpendCapExceeded
+        try:
+            result = submit_rotation(storage, scheduler.submit,
+                                     max_jobs=max_jobs)
+        except SpendCapExceeded as exc:
+            return _json(429, error_body("spend_cap_reached", str(exc)))
+        status = 202 if result["submitted"] else 429
+        if not result["submitted"]:
+            return _json(status, error_body(
+                "spend_cap_reached",
+                result.get("refused") or "no rotation job could be queued"))
+        return _json(status, success_body(result))
+
+    # Stale reservation settlement: admin session only, audited, never
+    # automatic. The administrator supplies the verified actual count.
+    @app.get("/api/v1/admin/discovery/reservations")
+    def admin_list_reservations(request: Request):
+        _require_admin(request)
+        return success_body(admin_ops.reservations(
+            storage, dict(request.query_params)))
+
+    @app.post("/api/v1/admin/discovery/reservations/{run_id}/settle")
+    async def admin_settle_reservation(run_id: str, request: Request):
+        actor = _require_admin(request)
+        payload = await _optional_json(request)
+        return success_body(admin_ops.settle_reservation(
+            storage, actor, run_id, payload))
 
     @app.get("/api/v1/admin/discovery/jobs")
     def admin_list_discovery_jobs(request: Request):

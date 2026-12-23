@@ -93,6 +93,26 @@ class IntelligenceRepository(Protocol):
         """One stored automation discovery job run (or None)."""
         ...
 
+    def list_discovery_jobs_for_budget(self, *, started_since: str,
+                                       completed_since: str,
+                                       limit: int) -> list[dict]:
+        """Ledger rows the SerpAPI budget needs: started since the scan date,
+        every unfinished reservation, and rows finished since the window
+        day (shared SQL in :class:`database.vault_store.VaultStoreMixin`)."""
+        ...
+
+    def list_unsettled_discovery_reservations(self, limit: int = 200
+                                              ) -> list[dict]:
+        """Unfinished reservations, oldest first."""
+        ...
+
+    def settle_discovery_reservation(self, run_id: str, *,
+                                     actual_requests: int, reason: str,
+                                     actor: dict,
+                                     settled_at: str | None = None) -> dict:
+        """Admin-only settlement with a verified count (append-only trail)."""
+        ...
+
     # -- Phase 8: submission assets + link accessibility ----------------------
 
     def save_track(self, track: dict) -> dict:

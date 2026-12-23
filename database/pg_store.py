@@ -27,6 +27,7 @@ import os
 import re
 import sys
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 
@@ -177,6 +178,12 @@ def _org_from_row(row: dict) -> dict:
         "raw_metadata": _j(row["raw_metadata"], {}),
         "first_stored_at": row["first_stored_at"],
         "last_stored_at": row["last_stored_at"],
+        **({"intelligence_assessment": (
+                _j(row["intelligence_assessment"], {})
+                if row["intelligence_assessment"] is not None else None),
+            "assessment_status": row["assessment_status"],
+            "assessed_at": row["assessed_at"]}
+           if "intelligence_assessment" in row else {}),
     }
 
 
@@ -1056,9 +1063,15 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
         Upserting on the PRIMARY KEY ``run_id`` lets the async worker
         transition one row through queued -> running -> terminal without
         leaving duplicate ledger rows.
+
+        Inside the spend guard, a reservation is never written on a
+        connection other than the one holding the advisory lock: if that
+        connection was lost or replaced, :class:`SpendLockLost` is raised and
+        nothing is written (the run is refused).
         """
         with self._lock:
             self._ensure_connection()
+            self._check_spend_lock()
             cur = self._conn.cursor()
             cur.execute(
                 """
@@ -1082,6 +1095,9 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
                     error_message = EXCLUDED.error_message,
                     started_at = EXCLUDED.started_at,
                     completed_at = EXCLUDED.completed_at
+                -- A reservation an admin settled is final: a late
+                -- worker write never overwrites the verified count.
+                WHERE discovery_jobs.status <> 'settled'
                 """,
                 (str(report["run_id"]),
                  str(report.get("organization_type") or "dj"),
@@ -2122,6 +2138,212 @@ class PostgresStorage(VaultStoreMixin, AuthStoreMixin):
                 (_dumps(meta), utc_now_iso(), identity_key))
             self._conn.commit()
             return cur.rowcount > 0
+
+    # -- Radio Station Intelligence v2 ---------------------------------------
+
+    # Fixed key for the cross-process SerpAPI spend lock (pg_advisory_lock).
+    _SPEND_LOCK_KEY = 0x4D49455350454E44 & 0x7FFFFFFFFFFFFFFF  # "MIESPEND"
+
+    # Spend-lock state: the connection that holds the advisory lock and the
+    # thread that took it (one guard at a time per process: LEDGER_LOCK).
+    _spend_lock_conn = None
+    _spend_lock_owner = None
+    _SPEND_LOCK_POLL_MAX = 0.5
+
+    def _check_spend_lock(self) -> None:
+        """Raise SpendLockLost if THIS thread holds the spend lock but the
+        connection that holds it is gone. Call with ``self._lock`` held."""
+        if (self._spend_lock_conn is not None
+                and self._spend_lock_owner == threading.get_ident()
+                and self._conn is not self._spend_lock_conn):
+            from discovery.spend import SpendLockLost
+            raise SpendLockLost(
+                "database connection holding the SerpAPI spend lock was "
+                "lost; the reservation was not written and no provider call "
+                "was made")
+
+    @contextmanager
+    def spend_ledger_lock(self, timeout_seconds: float = 10.0):
+        """Session advisory lock serialising budget reserve-and-record
+        across server processes that share this database.
+
+        Bounded wait: ``pg_try_advisory_lock`` is polled (the coarse
+        connection lock is released between polls, so other requests on this
+        process keep working) until ``timeout_seconds``, then
+        :class:`SpendLockTimeout`. If the connection is unavailable,
+        :class:`SpendLockLost`. On exit the lock is released; if the holding
+        connection died, the server already released it with the session.
+        """
+        from discovery.spend import SpendLockLost, SpendLockTimeout
+        deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+        delay = 0.02
+        while True:
+            with self._lock:
+                self._ensure_connection()
+                if self._conn is None:
+                    raise SpendLockLost(
+                        "database connection unavailable; no SerpAPI "
+                        "reservation was made")
+                try:
+                    cur = self._conn.cursor()
+                    cur.execute("SELECT pg_try_advisory_lock(%s) AS got",
+                                (self._SPEND_LOCK_KEY,))
+                    row = cur.fetchone()
+                    self._conn.commit()
+                except Exception as exc:
+                    self._recover_connection()
+                    raise SpendLockLost(
+                        "could not take the SerpAPI spend lock "
+                        f"({type(exc).__name__}); no reservation was made"
+                    ) from exc
+                got = row["got"] if isinstance(row, dict) else row[0]
+                if got:
+                    self._spend_lock_conn = self._conn
+                    self._spend_lock_owner = threading.get_ident()
+                    break
+            if time.monotonic() >= deadline:
+                raise SpendLockTimeout(
+                    f"SerpAPI spend lock busy for more than "
+                    f"{timeout_seconds:g}s; no provider call was made "
+                    "(retry later)")
+            time.sleep(delay)
+            delay = min(delay * 2, self._SPEND_LOCK_POLL_MAX)
+        try:
+            yield
+        finally:
+            with self._lock:
+                held = self._spend_lock_conn
+                self._spend_lock_conn = None
+                self._spend_lock_owner = None
+                if held is not None and held is self._conn:
+                    try:
+                        cur = self._conn.cursor()
+                        cur.execute("SELECT pg_advisory_unlock(%s)",
+                                    (self._SPEND_LOCK_KEY,))
+                        self._conn.commit()
+                    except Exception:
+                        # Dropping the session releases the lock server-side.
+                        self._recover_connection()
+
+    def set_station_assessment(self, identity_key: str, assessment: dict,
+                               status: str, assessed_at: str) -> bool:
+        with self._lock:
+            self._ensure_connection()
+            cur = self._conn.cursor()
+            cur.execute(
+                "UPDATE organizations SET intelligence_assessment=%s::jsonb, "
+                "assessment_status=%s, assessed_at=%s WHERE identity_key=%s",
+                (_dumps(assessment), status, assessed_at, identity_key))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def set_station_meta_key(self, identity_key: str, key: str,
+                             value: dict | None) -> bool:
+        with self._lock:
+            self._ensure_connection()
+            cur = self._conn.cursor()
+            cur.execute(
+                "SELECT raw_metadata FROM organizations WHERE identity_key=%s",
+                (identity_key,))
+            row = cur.fetchone()
+            if row is None:
+                self._conn.commit()
+                return False
+            meta = _j(row["raw_metadata"], {})
+            if not isinstance(meta, dict):
+                meta = {}
+            if value is None:
+                meta.pop(key, None)
+            else:
+                meta[key] = value
+            cur.execute(
+                "UPDATE organizations SET raw_metadata=%s::jsonb, "
+                "last_stored_at=%s WHERE identity_key=%s",
+                (_dumps(meta), utc_now_iso(), identity_key))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def list_station_assessment_rows(self, limit: int = 5000) -> list[dict]:
+        with self._guard() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT * FROM organizations ORDER BY identity_key "
+                        "LIMIT %s", (int(limit),))
+            rows = cur.fetchall()
+        out = []
+        for row in rows:
+            data = _org_from_row(row)
+            data["visibility_tier"] = row.get("visibility_tier")
+            data["assigned_user_id"] = row.get("assigned_user_id")
+            out.append(data)
+        return out
+
+    def record_serpapi_usage(self, row: dict) -> None:
+        with self._lock:
+            self._ensure_connection()
+            cur = self._conn.cursor()
+            cur.execute(
+                "INSERT INTO serpapi_usage (usage_id, occurred_at, day, "
+                "category, run_id, query_hash, rotation_cell, attempt, "
+                "outcome, http_status, error_kind) VALUES "
+                "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                (row["usage_id"], row["occurred_at"], row["day"],
+                 row["category"], row.get("run_id"), row["query_hash"],
+                 row.get("rotation_cell"), int(row.get("attempt") or 0),
+                 row["outcome"], row.get("http_status"),
+                 row.get("error_kind")))
+            self._conn.commit()
+
+    def serpapi_usage_summary(self, since_day: str) -> dict:
+        from database.service import _usage_summary
+        with self._guard() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT day, category, outcome, COUNT(*) AS n "
+                "FROM serpapi_usage WHERE day >= %s "
+                "GROUP BY day, category, outcome ORDER BY day", (since_day,))
+            rows = [dict(r) for r in cur.fetchall()]
+        return _usage_summary(rows)
+
+    def serpapi_cells_last_used(self) -> dict[str, str]:
+        with self._guard() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT rotation_cell, MAX(occurred_at) AS last "
+                "FROM serpapi_usage WHERE rotation_cell IS NOT NULL "
+                "GROUP BY rotation_cell")
+            return {r["rotation_cell"]: r["last"] for r in cur.fetchall()}
+
+    def get_serpapi_cache(self, cache_key: str, now_iso: str) -> dict | None:
+        with self._guard() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT * FROM serpapi_query_cache WHERE cache_key=%s "
+                "AND expires_at > %s", (cache_key, now_iso))
+            row = cur.fetchone()
+        if not row:
+            return None
+        return {"cache_key": row["cache_key"], "query": row["query"],
+                "params": _j(row["params"], {}),
+                "results": _j(row["results"], []),
+                "fetched_at": row["fetched_at"],
+                "expires_at": row["expires_at"]}
+
+    def put_serpapi_cache(self, entry: dict) -> None:
+        with self._lock:
+            self._ensure_connection()
+            cur = self._conn.cursor()
+            cur.execute(
+                "INSERT INTO serpapi_query_cache (cache_key, query, params, "
+                "results, fetched_at, expires_at) VALUES "
+                "(%s, %s, %s::jsonb, %s::jsonb, %s, %s) "
+                "ON CONFLICT (cache_key) DO UPDATE SET query=EXCLUDED.query, "
+                "params=EXCLUDED.params, results=EXCLUDED.results, "
+                "fetched_at=EXCLUDED.fetched_at, "
+                "expires_at=EXCLUDED.expires_at",
+                (entry["cache_key"], entry["query"], _dumps(entry["params"]),
+                 _dumps(entry["results"]), entry["fetched_at"],
+                 entry["expires_at"]))
+            self._conn.commit()
 
     def set_station_overrides(self, identity_key: str,
                               overrides: dict | None) -> bool:
