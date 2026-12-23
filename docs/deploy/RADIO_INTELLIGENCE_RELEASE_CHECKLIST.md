@@ -14,29 +14,35 @@ December 2026: DJ at 05:00 UTC, stations at 06:00 UTC.** The workflow
 files in this repository say 06:00 and 07:00, so the n8n server's timezone is
 probably one hour ahead of UTC. That setting itself has not been seen.
 
+**Since 23 December 2026 the old station workflow is unpublished (inactive)**, so
+the 06:00 UTC station run no longer takes place. It stays off until the
+replacement is ready in step 10. The DJ workflow is still published and runs as
+before.
+
 ## Order at a glance
 
 | Step | Action | Changes production? |
 | --- | --- | --- |
 | 1 | Stranded-job inventory, first run | No (read-only) |
 | 2 | Fresh database backup, restore-tested | No |
-| 3 | Verify Railway, Vercel and n8n settings; export the old n8n workflow; confirm SerpAPI's terms | No |
+| 3 | Verify Railway, Vercel and n8n settings; confirm the old station workflow is exported and inactive; confirm SerpAPI's terms | No |
 | 4 | Verify the new SerpAPI key, still staged | No |
-| 5 | Create the release commit, push the feature branch, CI green | No (confirm in step 3) |
-| 6 | Stranded-job inventory, second run, then immediately deploy the exact commit, the new key and the budget settings **together** | **Yes: backend, migrations, key and settings** |
+| 5 | Verify the release commit, push the feature branch, CI green | No (confirm in step 3) |
+| 6 | Stranded-job inventory, second run, then immediately deploy the exact commit, the new key, the budget settings and the category shares **together** | **Yes: backend, migrations, key and settings** |
 | 7 | Verify the backend through the API, then record the key cutover (7a) | **Yes: one permanent record (7a)** |
 | 8 | Merge to `main`, verify Vercel | **Yes: frontend** |
 | 9 | Settle eligible stranded reservations | **Yes: permanent records** |
-| 10 | Replace and test the n8n station workflow | **Yes: uses real searches** |
+| 10 | Import and test the replacement n8n station workflow | **Yes: uses real searches** |
 | 11 | Final verification and release record | No |
 
 Rules for the whole release:
 
 - **Everything before step 1 and in steps 1 to 5 is a prerequisite.** Do not
   deploy (step 6) while any of those boxes is empty.
-- **The new SerpAPI key, the budget settings and the new backend go live in ONE
-  deployment (step 6).** Never apply the key on its own: the old backend still
-  allows 50 searches a day and could use up the new key in about five days.
+- **The new SerpAPI key, the five budget settings, the three category-share
+  settings and the new backend go live in ONE deployment (step 6).** Never apply
+  the key on its own: the old backend still allows 50 searches a day and could use
+  up the new key in about five days.
 - **Before any rollback to the old backend, the live value of
   `MIE_SERPAPI_DAILY_REQUEST_BUDGET` must be `8`.** See Rollback.
 - **Do not merge to `main` before step 7 has passed.** The new admin screens
@@ -112,7 +118,7 @@ and prints only status codes, counts and budget numbers.
   const show = ["daily_cap", "weekly_allowance", "cycle_allowance", "cycle_start",
     "used_today", "used_rolling_168h", "used_cycle", "weekly_room_now",
     "available", "limiting_factor", "unsettled_requests", "blocked_until_settled",
-    "key_cutover"];
+    "key_cutover", "weights", "allocation", "pooled", "release_hour"];
   console.log(JSON.stringify(Object.fromEntries(show.map((k) => [k, b[k]])), null, 2));
   const res = await get("/api/v1/admin/discovery/reservations");
   console.log("unsettled jobs:", (res.unsettled || []).length,
@@ -288,7 +294,8 @@ if the two keys belong to separate accounts.
 ### Railway variables
 
 Found on 23 December 2026: daily `50`; weekly, monthly, cycle day and reserve not
-set. All five must be staged for step 6.
+set. All five must be staged for step 6, together with the three category-share
+variables, which are new in this release.
 
 | Variable | Required value | Note |
 | --- | --- | --- |
@@ -297,30 +304,63 @@ set. All five must be staged for step 6.
 | `MIE_SERPAPI_MONTHLY_REQUEST_BUDGET` | `250` | Per billing cycle; no code default |
 | `MIE_SERPAPI_BILLING_CYCLE_DAY` | `16` | No code default |
 | `MIE_SERPAPI_RESERVE` | `5` | Also the code default |
+| `MIE_SERPAPI_SHARE_DJ` | `3` | Category share; code default 1 |
+| `MIE_SERPAPI_SHARE_INDUSTRY` | `2` | Category share; code default 1 |
+| `MIE_SERPAPI_SHARE_RADIO` | `3` | Category share; code default 1 |
+| `MIE_SERPAPI_POOL_RELEASE_HOUR` | **leave unset** | The code default, 18:00 UTC, is intended. Do not set `24`: unused searches would never be released |
 | `MIE_RADIO_ASSESSMENT_ENFORCE` | **leave unset** | Turning it on changes "verified" badges and which records are released |
 | `MIE_AUTOMATION_TOKEN` | unchanged | Must equal the n8n value |
 | `MIE_ADMIN_EMAILS` | set | Settlement and every admin route need an admin |
 
-- [ ] The five budget values are ready to be staged with the release, and nothing
-      has been applied yet.
+- [ ] The five budget values and the three category shares are ready to be staged
+      with the release, and nothing has been applied yet.
+- [ ] `MIE_SERPAPI_POOL_RELEASE_HOUR` is not present.
 - [ ] `MIE_ADMIN_EMAILS` and `MIE_AUTOMATION_TOKEN` confirmed.
 - [ ] `MIE_RADIO_ASSESSMENT_ENFORCE` is not present.
 - [ ] The automation token is the same in Railway and n8n, compared without
       printing, pasting or logging it.
 
+### How the search budget is divided
+
+Checked in the release code and on a simulated ledger on 23 December 2026
+(`allocate` and `compute_state` in `discovery/serpapi_budget.py`).
+
+- **The daily limit of 8 is one total for all categories**, divided by the
+  category shares. With shares 3, 2 and 3, a full day gives DJ 3, industry 2 and
+  radio 3 searches. The shares are weights, not fixed numbers: if another limit
+  leaves fewer than 8 for the day, the smaller total is divided the same way
+  (for example, 4 gives DJ 2, industry 1, radio 1).
+- **Before 18:00 UTC a category can use only its own share.** The DJ run at 05:00
+  UTC therefore cannot use the searches meant for the stations at 06:00 UTC.
+- **From 18:00 UTC unused searches are pooled** until the day ends at 00:00 UTC.
+  Any category can then use whatever is left, first come, first served, so a
+  single run can take all of it.
+- **The 168-hour limit of 56 and the billing-cycle limit of 250 stay shared.**
+  They have no category shares. When either is used up, every category stops.
+- The old backend ignores the category shares. With a daily limit of 8, its DJ run
+  alone could use the whole day. This is one more reason to apply the code and the
+  settings together.
+
 ### n8n and the existing station workflow
 
 - [ ] n8n has `MIE_BASE_URL` set to the backend URL, without a trailing slash.
-- [ ] Is the existing station workflow active? Yes / No: ______
-      Workflow ID: ______
-- [ ] **Existing station workflow exported**, for rollback (prerequisite: do not
-      deploy without it). On 23 December 2026 it was running daily and had NOT
-      been exported. Location: ______
-- [ ] The exported file opens, contains the station workflow, and contains no
-      token. (The workflows in this repository read the token from the n8n
-      environment. If a token was typed into the workflow itself, keep the
-      export private and out of Git.)
-- [ ] Do not change, deactivate or replace the workflow yet; that is step 10.
+- [x] **Existing station workflow exported**, for rollback (prerequisite: do not
+      deploy without it). Done on 23 December 2026, before it was unpublished.
+      Workflow: MIE Daily Station Discovery, ID `ljncRAJTf5APOOPH`
+      Location: `C:\Users\user\mie-backups\MIE Daily Station Discovery.json`
+      SHA-256:
+      `36deece811a0fa7d6d304981188c9808e343b606b01a5998337111a025514635`
+- [x] The exported file is valid, contains the station workflow (15 nodes),
+      matches the version that was published, and contains no token: it reads the
+      token from the n8n environment. Keep the export private and out of Git.
+- [x] The existing station workflow is **unpublished (inactive)** since 23 December
+      2026. This was done before the deployment on purpose, so that its daily run
+      cannot use up the new SerpAPI key.
+- [ ] It is still inactive immediately before step 6. **It must stay inactive until
+      the replacement is ready in step 10.** Do not publish, run, edit or delete
+      it.
+- [ ] MIE Daily DJ Discovery is still published and unchanged. **Do not modify the
+      DJ workflow** at any point in this release.
 
 ### Railway deployment behavior
 
@@ -377,33 +417,43 @@ The fingerprint cannot be turned back into the key.
 
 This check makes no SerpAPI request.
 
-## 5. Create the release commit, push the feature branch, pass CI
+## 5. Verify the release commit, push the feature branch, pass CI
 
 **Do not merge to `main`, and do not deploy, in this step.**
 
 Release commit:
 
-The release is three commits on `feat/radio-intelligence`, in this order. The
-first two are final: do not amend, squash or rebase them.
+The release is four commits on `feat/radio-intelligence`, in this order. All four
+already exist; do not create another one. The first three are final and pushed: do
+not amend, squash or rebase them.
 
 | # | Commit | Contents |
 |---|---|---|
 | 1 | `790dfd75f1f4e12c0a423b3530d7d77f39627b65` | Radio intelligence, budget limits, reservation settlement (59 files) |
 | 2 | `0ce3ec04a1603f25cb89cd44175da3eb456f0fa7` | SerpAPI key cutover, migration 0024 (13 files) |
-| 3 | The commit that contains this version of the checklist | CI database fix and this checklist (2 files) |
+| 3 | `64400caac995c9fba2c48a890995d93ca61f68eb` | CI database fix and an earlier version of this checklist (2 files) |
+| 4 | The commit that contains this version of the checklist | Final release checklist (1 file) |
+
+**Commit 4 is the release commit: the one to deploy.** A commit cannot contain its
+own SHA, so read the full SHA from Git and record it below. Once it is pushed, do
+not amend it either: any change gives it a new SHA and needs a new CI run.
 
 Commit 2 was pushed on 23 December 2026 and **failed CI**: the test database role
-could not create databases. Commit 3 changes no application code. Deploy commit
-3, never commit 2.
+could not create databases. Commit 3 fixed that and passed CI. Commits 3 and 4
+change no application code. Deploy commit 4 only, never commit 2.
 
-- [ ] Add the two files of the third commit **by name**. Do not use `git add -A`
-      or `git add .`:
-      - `.github/workflows/ci.yml`
-      - `docs/deploy/RADIO_INTELLIGENCE_RELEASE_CHECKLIST.md`
-- [ ] Before committing, `git diff --cached --name-only` lists exactly those two
-      files: no `.env`, `docs/audit/` or `requalify-*.json`.
-- [ ] Create the third commit on top of `0ce3ec0`.
-- [ ] `git log --oneline origin/main..HEAD` lists exactly these three commits.
+- [ ] `git log --oneline origin/main..HEAD` lists exactly these four commits, and
+      the newest is `docs: finalize radio intelligence production release
+      checklist`.
+- [ ] `git rev-parse HEAD^` prints the full SHA of commit 3.
+- [ ] `git diff --name-only HEAD^ HEAD` lists only
+      `docs/deploy/RADIO_INTELLIGENCE_RELEASE_CHECKLIST.md`: no `.env`,
+      `docs/audit/` or `requalify-*.json`.
+- [ ] `git status --short` prints nothing, or only this checklist if you fill it in
+      here. Do not commit the filled-in copy before step 11 is complete: that would
+      change the release commit. If anything ever has to be added, add it **by
+      name**. Do not use `git add -A` or `git add .`.
+- [ ] Release commit, full SHA of commit 4 from `git rev-parse HEAD`: ______
 - [ ] `git ls-tree --name-only HEAD database/migrations/postgres/` lists 0021,
       0022, 0023 and 0024.
 - [ ] The full test suite and the live PostgreSQL 17 tests passed for this
@@ -426,7 +476,8 @@ Push and CI:
 
 - [ ] Push only `feat/radio-intelligence`. Never use `git push --all`: a local
       backup branch contains a private document.
-- [ ] CI is green on the pushed commit, with **four** expected skips:
+- [ ] CI is green on commit 4 itself, not only on commit 3, with **four** expected
+      skips:
       - `tests/test_station_exclusion.py`, two tests: the private audited report
         is not in Git. (They run on a computer that has the report.)
       - `tests/test_phase6_database_api.py`, one test: it needs the PostgreSQL
@@ -439,7 +490,10 @@ Push and CI:
 
       Any other skip must be explained before continuing. Skipped live
       PostgreSQL tests mean CI did not test the database.
-- [ ] Verified release commit (full SHA of the third commit): ______
+- [ ] Verified release commit: the full SHA that CI passed on equals the full SHA of
+      commit 4 recorded above, and
+      `git ls-remote origin refs/heads/feat/radio-intelligence` prints the same
+      SHA: ______
 - [ ] If Vercel builds a preview of the branch, do not use or promote it. By
       default its build points at the production backend.
 
@@ -457,29 +511,33 @@ The deployment restarts the backend, and a restart can strand running jobs.
 - [ ] Every difference from the first run is explained: ______
 - [ ] No job is genuinely running. If one is, wait for it to finish and run
       the inventory again.
-- [ ] No scheduled run (**05:00 UTC DJ, 06:00 UTC stations**) will start during
-      the deployment. Do not deploy between 04:30 and 07:00 UTC.
+- [ ] No scheduled run (**05:00 UTC DJ**) will start during the deployment, and the
+      old station workflow (formerly 06:00 UTC) is still inactive. Do not deploy
+      between 04:30 and 07:00 UTC.
 - [ ] Settle nothing yet.
 
 ### Deploy immediately afterwards: code, key and settings together
 
 These must go live in **one** Railway deployment:
 
-1. the backend at the exact commit from step 5;
+1. the backend at the exact commit from step 5 (commit 4, by its full SHA);
 2. the new `SERPAPI_API_KEY` (already staged);
-3. the five budget variables from step 3: `8`, `56`, `250`, `16` and `5`.
+3. the five budget variables from step 3: `8`, `56`, `250`, `16` and `5`;
+4. the three category-share variables from step 3: DJ `3`, industry `2` and
+   radio `3`.
 
-- [ ] All three are staged, and Railway's list of staged changes shows exactly the
-      source commit, `SERPAPI_API_KEY` and the five budget variables, nothing
-      else. If they cannot be applied in one deployment, stop.
-- [ ] The step 3 prerequisites are complete: old n8n workflow exported, and
-      SerpAPI's terms confirmed.
+- [ ] All four are staged, and Railway's list of staged changes shows exactly the
+      source commit, `SERPAPI_API_KEY`, the five budget variables and the three
+      category-share variables, nothing else. If they cannot be applied in one
+      deployment, stop.
+- [ ] The step 3 prerequisites are complete: old station workflow exported and
+      inactive, and SerpAPI's terms confirmed.
 If the deployment is delayed or a job may have started since, run the inventory
 again first.
 
 - [ ] Deploy the Railway backend from the exact commit recorded in step 5, not
       from a branch name that can move.
-- [ ] The commit shown by Railway equals that SHA. New deployment
+- [ ] The commit shown by Railway equals that full SHA. New deployment
       ID: ______
 - [ ] The startup log shows `APPLYING` then `SUCCESS` for
       `0022_radio_intelligence.sql`,
@@ -487,6 +545,8 @@ again first.
       `0024_serpapi_key_cutovers.sql`.
 - [ ] The live values of all five budget variables are correct. From this point
       `MIE_SERPAPI_DAILY_REQUEST_BUDGET` is `8`, as any rollback requires.
+- [ ] The live values of the three category-share variables are correct (`3`, `2`,
+      `3`), and `MIE_SERPAPI_POOL_RELEASE_HOUR` is still not present.
 
 Migrations run automatically at startup, each in its own transaction. If one
 fails, it is rolled back and startup fails: this is a rollback trigger. Do not
@@ -511,6 +571,10 @@ The new admin screens are not deployed yet, so use the API, not the console.
         `cycle_allowance` 250 (lower only if the SerpAPI plan allowance is
         lower), and `cycle_start` on the 16th or the renewal date reported by
         SerpAPI.
+      - The category shares are right: `weights` is dj 3, industry 2, radio 3, and
+        `release_hour` is 18. `allocation` divides today's total, so it shows
+        3, 2 and 3 only when all 8 searches are allowed that day. It can be lower,
+        even 0, before the key cutover in step 7a.
       - The unsettled jobs agree with the second inventory in step 6, apart
         from jobs stranded by the restart.
       - Do not add `?account=true` to the usage route; it calls the SerpAPI
@@ -556,7 +620,7 @@ What matters is that no new search starts while a budget is exhausted:
 - Do not use up the budget just to see a refusal, and do not start extra runs
   for it. Refusal at each limit is covered by the automated tests.
 - `available` can be 0 for radio alone before 18:00 UTC. That means radio has
-  used its daily share; it is normal.
+  used its daily share; it is normal. The same applies to DJ and industry.
 - `blocked_until_settled: true` means only step 9 can free room in the
   168-hour window. It is the intended safe behavior.
 
@@ -638,8 +702,8 @@ Only after every box in steps 7 and 7a is ticked.
 
 - [ ] Merge `feat/radio-intelligence` into `main`. Merge commit: ______
 - [ ] The merged files equal the deployed backend commit:
-      `git diff --stat <release SHA> origin/main` prints nothing. If it prints
-      anything, stop and review it.
+      `git diff --stat <full SHA of commit 4> origin/main` prints nothing. If it
+      prints anything, stop and review it.
 - [ ] Do not delete the feature branch until step 11 is complete and Railway
       is confirmed not to depend on it.
 - [ ] Railway is still running the release commit from step 6, or a deployment
@@ -687,11 +751,12 @@ from the daily budget of 8.** They cannot be refunded. Run it once. Do not run
 unnecessary manual tests.
 
 **When to test.** One run can queue up to three jobs, each reserving up to three
-searches. With the default settings:
+searches. With the settings from step 3:
 
-- Before 18:00 UTC, radio is limited to its share of the day, 2 of 8. The
-  06:00 UTC schedule may already have used it, and a run may then be refused or
-  do very little.
+- Before 18:00 UTC, radio is limited to its share of the day, 3 of 8: enough for
+  one full job. Further jobs in the same run are refused, which is normal. While
+  the station schedule is off, only other radio runs that day can have used the
+  share already; a run may then be refused or do very little.
 - From 18:00 UTC, unused searches of all categories are pooled. This is the
   most useful time to test, but one run can use everything left that day.
 - Test only when `available.radio` is at least 3, enough for one full job. If it
@@ -699,10 +764,11 @@ searches. With the default settings:
   finish step 9 first. If the remaining jobs cannot be verified, leave the new
   workflow inactive; do not settle them just to make room.
 
-- [ ] The export from step 3 is still current. If the old workflow was changed
-      since, export it again.
-- [ ] Deactivate the old workflow, so that the old and new workflows never both
-      run.
+- [ ] The export from step 3 still exists and its SHA-256 is unchanged. If the old
+      workflow was changed since, export it again.
+- [ ] The old workflow (`ljncRAJTf5APOOPH`) is **still inactive**. It was
+      unpublished on 23 December 2026; if it is active again, stop, unpublish it
+      and find out why. The old and new workflows must never both run.
 - [ ] Import `n8n/workflows/mie-daily-station-discovery.json`. It imports as
       inactive. Leave the DJ workflow untouched.
 - [ ] `MIE_BASE_URL` and `MIE_AUTOMATION_TOKEN` are available to it (step 3).
@@ -741,12 +807,12 @@ searches. With the default settings:
 
 | Record | Value |
 | --- | --- |
-| Release commit (backend) | ______ |
+| Release commit (backend): full SHA of commit 4 | ______ |
 | Merge commit on `main` | ______ |
 | Railway deployment ID, new / previous | ______ / ______ |
 | Key cutover ID, time (UTC), authorized by | ______ |
 | Vercel deployment ID, new / previous | ______ / ______ |
-| n8n workflow ID, new / export of the old one | ______ / ______ |
+| n8n station workflow ID, new / old | ______ / `ljncRAJTf5APOOPH` (inactive; export recorded in step 3) |
 | Backup location or ID | ______ |
 | Released by, date and time (UTC) | ______ |
 
@@ -773,8 +839,9 @@ usage; use step 9 where it applies, or wait for the usage to leave the window.
 ### Before any rollback: the daily budget must be 8
 
 **The old backend enforces only the daily limit.** It ignores the 168-hour limit,
-the billing-cycle limit, the reserve and the key cutover, and it would use the NEW
-key. With the former value of `50` it could use up that key in about five days.
+the billing-cycle limit, the reserve, the category shares and the key cutover, and
+it would use the NEW key. With the former value of `50` it could use up that key
+in about five days.
 
 - [ ] The live value of `MIE_SERPAPI_DAILY_REQUEST_BUDGET` is `8`, checked now and
       not from memory. If it is not, set it to `8` and confirm it is live
@@ -809,9 +876,18 @@ Afterwards:
 - [ ] **Keep `MIE_SERPAPI_DAILY_REQUEST_BUDGET` at `8`. Never restore `50`.**
       The old backend enforces only the daily limit; it has no rolling
       168-hour or billing-cycle limit. The other variables can stay set.
-- [ ] Only after the old backend is confirmed healthy, re-import the old
-      station workflow exported in step 3, if the station schedule is still
-      needed. Activate it only if it was active before the release.
+- [ ] **Leave the old station workflow unpublished. A rollback never republishes
+      it automatically**, although it was active before the release. Each run
+      submits 21 jobs, and the old backend has no category shares, so it could use
+      all searches left that day.
+- [ ] Only if the station schedule is still needed, and only after the old backend
+      is confirmed healthy, the daily budget is confirmed to be `8` and the new
+      station workflow is confirmed inactive, may the production owner decide to
+      publish it again. Decision, name, date and time (UTC): ______
+      It is still in n8n (`ljncRAJTf5APOOPH`), so it does not have to be imported.
+      Use the export from step 3 only if it was changed or deleted; check the
+      SHA-256 first, and make sure the imported copy is inactive.
+- [ ] MIE Daily DJ Discovery was not modified during the rollback.
 - [ ] Record what was rolled back, when, why and by whom: ______
 
 ### The database stays as it is
