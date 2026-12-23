@@ -383,47 +383,63 @@ This check makes no SerpAPI request.
 
 Release commit:
 
-The release is two commits on `feat/radio-intelligence`: `790dfd7` (59 files,
-already created; do not amend it) and a second one with the key cutover (the 12
-files below and this checklist, 13 in all).
+The release is three commits on `feat/radio-intelligence`, in this order. The
+first two are final: do not amend, squash or rebase them.
 
-- [ ] Add the 13 files of the second commit **by name**. Do not use `git add -A`
+| # | Commit | Contents |
+|---|---|---|
+| 1 | `790dfd75f1f4e12c0a423b3530d7d77f39627b65` | Radio intelligence, budget limits, reservation settlement (59 files) |
+| 2 | `0ce3ec04a1603f25cb89cd44175da3eb456f0fa7` | SerpAPI key cutover, migration 0024 (13 files) |
+| 3 | The commit that contains this version of the checklist | CI database fix and this checklist (2 files) |
+
+Commit 2 was pushed on 23 December 2026 and **failed CI**: the test database role
+could not create databases. Commit 3 changes no application code. Deploy commit
+3, never commit 2.
+
+- [ ] Add the two files of the third commit **by name**. Do not use `git add -A`
       or `git add .`:
-      - `backend/admin_ops.py`, `backend/app.py`, `backend/routes.py`
-      - `database/migrations/postgres/0024_serpapi_key_cutovers.sql` (new)
-      - `database/repository.py`, `database/schema.py`, `database/vault_store.py`
-      - `discovery/serpapi_budget.py`
+      - `.github/workflows/ci.yml`
       - `docs/deploy/RADIO_INTELLIGENCE_RELEASE_CHECKLIST.md`
-      - `tests/test_entitlements_matrix.py`, `tests/test_radio_pg_live.py`,
-        `tests/test_reservation_settlement.py`
-      - `tests/test_serpapi_key_cutover.py` (new)
-- [ ] Before committing, `git diff --cached --name-only` lists exactly those
-      13 files: no `.env`, `docs/audit/` or `requalify-*.json`.
-- [ ] Create the second commit on `feat/radio-intelligence`, on top of `790dfd7`.
+- [ ] Before committing, `git diff --cached --name-only` lists exactly those two
+      files: no `.env`, `docs/audit/` or `requalify-*.json`.
+- [ ] Create the third commit on top of `0ce3ec0`.
+- [ ] `git log --oneline origin/main..HEAD` lists exactly these three commits.
 - [ ] `git ls-tree --name-only HEAD database/migrations/postgres/` lists 0021,
       0022, 0023 and 0024.
 - [ ] The full test suite and the live PostgreSQL 17 tests passed for this
       code. (The live tests need a disposable server with the `anon`,
       `authenticated` and `service_role` roles, never production.)
 
+CI test database (`.github/workflows/ci.yml`). It exists only inside each GitHub
+Actions run and is discarded afterwards. No production credentials are used, and
+**none of these settings may be applied to Supabase or Railway**:
+
+- PostgreSQL 17, the same major version as production.
+- The tests connect as `mie_app`, a restricted role: not a superuser, and it
+  cannot bypass row security or create roles. It may create databases, because
+  some tests need one each (the SerpAPI spend lock covers a whole database).
+- Autovacuum is off on this server only. `mie_app` may not stop an autovacuum
+  worker, so one connected to a test's database would make deleting that database
+  fail at random.
+
 Push and CI:
 
 - [ ] Push only `feat/radio-intelligence`. Never use `git push --all`: a local
       backup branch contains a private document.
-- [ ] CI is green on the pushed commit, and its skipped tests are only the
-      expected ones:
-      - Three skips that also occur in a full local run: the two
-        audited-allowlist tests (the private report is not in Git) and the
-        missing-driver check (the PostgreSQL driver is installed).
-      - One more that occurs only when a test database is configured for the
-        whole run, as in CI:
-        `test_every_live_postgres_class_is_gated_on_the_dedicated_dsn`.
-      - Between 23:00 and 24:00 UTC only:
-        `test_final_weekly_searches_on_the_168_hour_boundary`.
+- [ ] CI is green on the pushed commit, with **four** expected skips:
+      - `tests/test_station_exclusion.py`, two tests: the private audited report
+        is not in Git. (They run on a computer that has the report.)
+      - `tests/test_phase6_database_api.py`, one test: it needs the PostgreSQL
+        driver to be missing.
+      - `tests/test_production_db_isolation.py`, one test: it runs only without a
+        test database.
+
+      A fifth is expected only between 23:00 and 24:00 UTC:
+      `test_final_weekly_searches_on_the_168_hour_boundary`.
 
       Any other skip must be explained before continuing. Skipped live
       PostgreSQL tests mean CI did not test the database.
-- [ ] Verified release commit (full SHA of the second commit): ______
+- [ ] Verified release commit (full SHA of the third commit): ______
 - [ ] If Vercel builds a preview of the branch, do not use or promote it. By
       default its build points at the production backend.
 
