@@ -85,6 +85,34 @@ What can still start now is ``D - used_today``, which is never more than
 every reservation, so window room that frees up during the day (usage older
 than 168 hours) becomes available as soon as it leaves the window.
 
+Key cutover (SerpAPI key rotation)
+----------------------------------
+A new key has its own allowance, so usage that finished under the old key must
+not consume it. An administrator records the rotation once
+(``serpapi_key_cutovers``; append-only, audited). While the key in
+``SERPAPI_API_KEY`` is the one that cutover names (compared by a truncated
+one-way fingerprint; the key is never stored or logged):
+
+* a row that FINISHED strictly before ``cutover_at`` counts in none of the
+  three MIE limits. Its record is never changed;
+* everything else counts exactly as before: EVERY unfinished reservation,
+  whatever its age, and any run that finished (or was settled) at or after the
+  cutover, even if it started earlier;
+* ``searches_left - reserve`` stays an independent ceiling, and searches that
+  SerpAPI may not have counted yet (unfinished, or finished after the
+  snapshot) are subtracted from it;
+* when the Account API is unavailable, the count verified at the cutover minus
+  the reserve minus everything counted since is a further ceiling until that
+  key's allowance renews.
+
+Startup records when each key was first seen running. A ``cutover_at`` later
+than that would hide searches the new key already made, so it is refused
+unless it carries its own audited ``late_reason``.
+
+No cutover on record -> none of this applies. A cutover naming a different key
+(rolled back, or rotated again without a new cutover) is ignored, so ALL usage
+counts: the conservative direction.
+
 Category allocation
 -------------------
 Weights ``MIE_SERPAPI_SHARE_DJ|INDUSTRY|RADIO`` (integers >= 0, default 1).
@@ -98,6 +126,7 @@ from that hour, ``D - used_total``.
 from __future__ import annotations
 
 import calendar
+import hashlib
 import json
 import logging
 import os
@@ -342,6 +371,83 @@ def account_snapshot(*, force: bool = False,
         _account_cache["snapshot"] = snapshot
         _account_cache["at"] = clock()
         return snapshot
+
+
+# -- key cutover -----------------------------------------------------------------
+
+def key_fingerprint(api_key: str | None) -> str | None:
+    """First 12 hex characters of SHA-256(key): identifies a key without
+    revealing it. None when there is no key."""
+    key = (api_key or "").strip()
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12] if key else None
+
+
+def active_key_fingerprint() -> str | None:
+    return key_fingerprint(os.environ.get("SERPAPI_API_KEY"))
+
+
+def note_active_key(repository) -> None:
+    """At startup: remember when this key was first seen running, so a cutover
+    cannot quietly be dated later. Never blocks startup: without the note, a
+    cutover needs an explicit ``late_reason``."""
+    fingerprint = active_key_fingerprint()
+    note = getattr(repository, "note_serpapi_key_first_seen", None)
+    if fingerprint is None or not callable(note):
+        return
+    try:
+        note(fingerprint)
+    except Exception as exc:
+        logger.warning("could not record when the SerpAPI key was first "
+                       "seen: %s", type(exc).__name__)
+
+
+@dataclass(frozen=True)
+class KeyCutover:
+    cutover_id: str
+    at: datetime
+    fingerprint: str
+    searches_left: int           # verified by the Account API at the cutover
+    renewal_date: str | None
+
+    def excludes(self, entry: "LedgerEntry") -> bool:
+        """Only usage that FINISHED before the cutover. Unfinished rows and
+        rows with an unreadable finish time always count."""
+        return (not entry.unfinished and entry.window_ts is not None
+                and entry.window_ts < self.at)
+
+
+def load_cutover(repository, now: datetime
+                 ) -> tuple[KeyCutover | None, dict | None]:
+    """``(cutover to apply, description)``; ``(None, None)`` if none exists."""
+    read = getattr(repository, "latest_serpapi_key_cutover", None)
+    row = read() if callable(read) else None
+    if not isinstance(row, dict):
+        return None, None
+    info = {"cutover_id": row.get("cutover_id"),
+            "cutover_at": row.get("cutover_at"),
+            "key_fingerprint": row.get("key_fingerprint"),
+            "applied": False, "excluded_requests": 0}
+    at = parse_utc(row.get("cutover_at"))
+    if row.get("key_fingerprint") != active_key_fingerprint():
+        info["not_applied_because"] = (
+            "the configured SerpAPI key is not the key this cutover names; "
+            "all recorded usage is counted")
+        return None, info
+    if at is None or at > now:
+        info["not_applied_because"] = "the cutover time has not been reached"
+        return None, info
+    info["applied"] = True
+    return KeyCutover(str(row["cutover_id"]), at, row["key_fingerprint"],
+                      int(row["account_searches_left"]),
+                      row.get("account_renewal_date")), info
+
+
+def _not_yet_billed(entries: list["LedgerEntry"], fetched_at: str) -> int:
+    """Requests SerpAPI's ``searches_left`` may not reflect yet: unfinished
+    rows and rows that finished at or after the snapshot."""
+    seen = parse_utc(fetched_at)
+    return sum(e.requests for e in entries
+               if e.window_ts is None or seen is None or e.window_ts >= seen)
 
 
 # -- billing cycle ---------------------------------------------------------------
@@ -601,6 +707,7 @@ class BudgetState:
     limiting_factor: str
     account: dict | None = None
     notes: list[str] = field(default_factory=list)
+    key_cutover: dict | None = None  # None: no cutover on record
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -640,7 +747,24 @@ def compute_state(repository, *, now: datetime | None = None,
                      "31 days (conservative)")
     window_start = moment - ROLLING_WINDOW
     scan_from = min(cycle.start, window_start.date())
+    cutover, cutover_info = load_cutover(repository, moment)
+    # Without the Account API, the count verified at the cutover still bounds
+    # the new key until its allowance renews.
+    baseline = cutover is not None and snap is None and (
+        today.isoformat() < cutover.renewal_date if cutover.renewal_date
+        else cycle.start <= cutover.at.date())
+    if baseline:
+        scan_from = min(scan_from, cutover.at.date())
     entries = ledger_entries(repository, scan_from, window_start=window_start)
+    if cutover is not None:
+        old_key = [e for e in entries if cutover.excludes(e)]
+        entries = [e for e in entries if not cutover.excludes(e)]
+        cutover_info["excluded_requests"] = sum(e.requests for e in old_key)
+        notes.append(f"SerpAPI key cutover at {cutover.at.isoformat()}: usage "
+                     "finished before it is not counted")
+    elif cutover_info is not None:
+        notes.append("SerpAPI key cutover not applied: "
+                     + cutover_info["not_applied_because"])
     daily = _by_day(entries)
     window = rolling_window(entries, moment, weekly)
     yesterday = today - timedelta(days=1)
@@ -660,9 +784,17 @@ def compute_state(repository, *, now: datetime | None = None,
         # to the start of the day, minus the safety reserve.
         rooms["serpapi_remaining"] = (snap.searches_left + used_today_total
                                       - reserve())
+        if cutover is not None:
+            rooms["serpapi_remaining"] -= _not_yet_billed(entries,
+                                                          snap.fetched_at)
+    if baseline:
+        used_since = sum(e.requests for e in entries
+                         if e.day != today.isoformat())
+        rooms["cutover_allowance"] = (cutover.searches_left - reserve()
+                                      - used_since)
     # Ties resolve in this order, so the reported limit is stable.
     order = ("daily_limit", "weekly_window", "billing_cycle",
-             "serpapi_remaining")
+             "serpapi_remaining", "cutover_allowance")
     limiting = min(rooms, key=lambda k: (rooms[k], order.index(k)))
     total = max(0, rooms[limiting])
     alloc = allocate(total, w)
@@ -684,7 +816,8 @@ def compute_state(repository, *, now: datetime | None = None,
         cycle_source=cycle.source,
         used_cycle=used_cycle_before + used_today_total,
         cycle_room_start_of_day=max(0, min(
-            [rooms[k] for k in ("billing_cycle", "serpapi_remaining")
+            [rooms[k] for k in ("billing_cycle", "serpapi_remaining",
+                                "cutover_allowance")
              if k in rooms] or [total])),
         weekly_allowance=weekly,
         used_rolling_168h=window.used,
@@ -704,7 +837,8 @@ def compute_state(repository, *, now: datetime | None = None,
         daily_cap=cap, daily_total=total, weights=w, allocation=alloc,
         used_today=today_cats, release_hour=hour, pooled=pooled,
         available=available, limiting_factor=limiting,
-        account=snap.to_dict() if snap else None, notes=notes)
+        account=snap.to_dict() if snap else None, notes=notes,
+        key_cutover=cutover_info)
 
 
 def available_for(repository, category: str, *,
@@ -722,6 +856,7 @@ LIMIT_LABELS = {
     "weekly_window": "Rolling 168-hour limit",
     "billing_cycle": "Billing-cycle limit",
     "serpapi_remaining": "SerpAPI searches left",
+    "cutover_allowance": "Allowance verified at the key cutover",
     "allowance_unknown": "Allowance unknown",
     "config_error": "Budget configuration error",
     "ledger_unverifiable": "Spend ledger cannot be verified",
@@ -765,6 +900,10 @@ def _blocked_message(key: str, state: "BudgetState | None",
     if key == "serpapi_remaining":
         left = (state.account or {}).get("searches_left")
         return (f"SerpAPI reports {left} searches left; the last "
+                f"{reserve()} are held in reserve.")
+    if key == "cutover_allowance":
+        return ("The SerpAPI Account API is unavailable and the allowance "
+                "verified at the key cutover is used up; the last "
                 f"{reserve()} are held in reserve.")
     return f"Live searches are blocked ({key})."
 
@@ -860,6 +999,7 @@ def display_summary(repository, *, now: datetime | None = None,
         "release_hour_utc": state.release_hour,
         "category_blocked": category_blocked,
         "notes": list(state.notes),
+        "key_cutover": state.key_cutover,
     })
     return out
 

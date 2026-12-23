@@ -75,6 +75,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from backend.contracts import (
@@ -198,6 +199,8 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
     if link_fetcher is None:
         link_fetcher = submission_service.default_link_fetcher()
     from discovery.async_discovery import DiscoveryJobScheduler
+    from discovery.serpapi_budget import note_active_key
+    note_active_key(storage)
     scheduler = DiscoveryJobScheduler(storage, fetcher=discover_fetcher)
     app = FastAPI(title="Music Intelligence Engine API",
                   version="0.8",
@@ -1318,6 +1321,20 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
                 "spend_cap_reached",
                 result.get("refused") or "no rotation job could be queued"))
         return _json(status, success_body(result))
+
+    # SerpAPI key rotation: admin session only, audited, never automatic.
+    @app.get("/api/v1/admin/serpapi/key-cutovers")
+    def admin_list_key_cutovers(request: Request):
+        _require_admin(request)
+        return success_body(admin_ops.key_cutovers(storage))
+
+    @app.post("/api/v1/admin/serpapi/key-cutovers")
+    async def admin_record_key_cutover(request: Request):
+        actor = _require_admin(request)
+        payload = await _optional_json(request)
+        # Threadpool: this one makes a (free) Account API request.
+        return success_body(await run_in_threadpool(
+            admin_ops.record_key_cutover, storage, actor, payload))
 
     # Stale reservation settlement: admin session only, audited, never
     # automatic. The administrator supplies the verified actual count.

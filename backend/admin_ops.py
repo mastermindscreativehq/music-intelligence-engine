@@ -611,6 +611,86 @@ def settle_reservation(storage, actor: dict, run_id: str,
     return {"settlement": record}
 
 
+# -- SerpAPI key cutover (admin only; never automatic) ----------------------
+
+def key_cutovers(storage) -> dict:
+    """Recorded key rotations and whether the latest one applies to the key
+    this server is running with. Never calls SerpAPI, never returns a key."""
+    from datetime import datetime, timezone
+    from discovery import serpapi_budget as sb
+    _, latest = sb.load_cutover(storage, datetime.now(timezone.utc))
+    if latest is not None:
+        latest.pop("excluded_requests", None)     # a budget figure; see usage
+    active = sb.active_key_fingerprint()
+    return {"active_key_fingerprint": active,
+            # Use this as cutover_at: when this key first ran here.
+            "active_key_first_seen_at":
+                storage.serpapi_key_first_seen(active) if active else None,
+            "latest": latest,
+            "cutovers": storage.list_serpapi_key_cutovers(limit=50)}
+
+
+def record_key_cutover(storage, actor: dict, payload: dict) -> dict:
+    """Record that the SerpAPI key was rotated.
+
+    The administrator states when the new key went live, confirms its
+    fingerprint and gives a reason. The key this server is RUNNING with must
+    match, and SerpAPI's free Account API must confirm it has searches left:
+    that verified count bounds the key later if the Account API is down.
+    """
+    from datetime import datetime
+    from database.vault_store import KeyCutoverError
+    from discovery import serpapi_budget as sb
+    from discovery import spend
+    payload = payload or {}
+    reason = _reason(payload)
+    late_reason = (_reason(payload, "late_reason")
+                   if payload.get("late_reason") is not None else None)
+    if not (actor or {}).get("email"):
+        raise OpError(403, "forbidden", "an identified administrator is required")
+    try:
+        cutover_at = datetime.fromisoformat(
+            str(payload.get("cutover_at") or "").replace("Z", "+00:00"))
+    except ValueError:
+        cutover_at = None
+    if cutover_at is None or cutover_at.tzinfo is None:
+        raise _bad("cutover_at is required: when the new key went live, as "
+                   "ISO-8601 with a UTC offset")
+    active = sb.active_key_fingerprint()
+    if active is None:
+        raise OpError(409, "no_active_key", "no SerpAPI key is configured")
+    # The submitted value is never echoed: it could be a key pasted by mistake.
+    if payload.get("key_fingerprint") != active:
+        raise OpError(409, "key_mismatch",
+                      "key_fingerprint does not match the key this server is "
+                      "running with; the new key may not be live yet")
+    snap = sb.account_snapshot(force=True)       # outside every lock
+    if snap is None:
+        raise OpError(503, "account_unverified",
+                      "the SerpAPI Account API could not verify this key's "
+                      "allowance; nothing was recorded")
+    if snap.searches_left <= sb.reserve():
+        raise OpError(409, "allowance_exhausted",
+                      f"SerpAPI reports {snap.searches_left} searches left for "
+                      "this key, which is within the reserve; nothing was "
+                      "recorded")
+    try:
+        with spend.ledger_guard(storage, prefetch=False):
+            record = storage.record_serpapi_key_cutover(
+                cutover_at=cutover_at, key_fingerprint=active,
+                searches_left=snap.searches_left,
+                plan_allowance=snap.searches_per_month,
+                renewal_date=snap.renewal_date, checked_at=snap.fetched_at,
+                reason=reason, late_reason=late_reason, actor=actor)
+    except KeyCutoverError as exc:
+        conflict = exc.code in ("key_already_used", "not_after_previous",
+                                "late_reason_required")
+        raise OpError(409 if conflict else 400, exc.code, str(exc))
+    except spend.SpendCapExceeded as exc:   # lock busy/lost: nothing written
+        raise OpError(503, "ledger_busy", str(exc))
+    return {"cutover": record}
+
+
 # -- radio station intelligence ---------------------------------------------
 
 QUEUE_STATES = ("needs_review", "incomplete", "stale", "released_ineligible",

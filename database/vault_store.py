@@ -11,6 +11,7 @@ name (``stations`` in SQLite, ``organizations`` in PostgreSQL).
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 
@@ -39,6 +40,27 @@ class ReservationSettlementError(Exception):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
+
+
+class KeyCutoverError(Exception):
+    """A key cutover was refused. ``code``: invalid_time | invalid_key |
+    invalid_reason | invalid_actor | invalid_allowance | key_already_used |
+    not_after_previous | late_reason_required. Messages never contain key
+    material."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+_FINGERPRINT = re.compile(r"[0-9a-f]{12}")
+# Anything that looks like a pasted credential (SerpAPI keys are 64 hex).
+_SECRET_LIKE = re.compile(r"[A-Za-z0-9_\-]{32,}")
+
+
+def _utc_stamp(moment: datetime) -> str:
+    """Fixed-width UTC text, so text order is time order."""
+    return moment.astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
 SETTLED_STATUS = "settled"
@@ -530,4 +552,131 @@ class VaultStoreMixin:
                 {"status": SETTLED_STATUS, "actual_requests": actual_requests,
                  "completed_at": when, "reason": record["reason"],
                  "settlement_id": record["settlement_id"]})
+        return record
+
+    # -- SerpAPI key cutovers -------------------------------------------------
+    # discovery_jobs is never touched: the budget excludes older usage when it
+    # reads (:func:`discovery.serpapi_budget.compute_state`).
+
+    def note_serpapi_key_first_seen(self, key_fingerprint: str, *,
+                                    seen_at: datetime | None = None) -> None:
+        """Remember when a backend first ran with this key. Only the first
+        call per key has any effect."""
+        ph = self._AUTH_PLACEHOLDER
+        self._auth_write(
+            "INSERT INTO serpapi_key_first_seen (key_fingerprint, "
+            f"first_seen_at) VALUES ({ph}, {ph}) "
+            "ON CONFLICT (key_fingerprint) DO NOTHING",
+            (key_fingerprint,
+             _utc_stamp(seen_at or datetime.now(timezone.utc))))
+
+    def serpapi_key_first_seen(self, key_fingerprint: str) -> str | None:
+        ph = self._AUTH_PLACEHOLDER
+        row = self._auth_read_one(
+            "SELECT first_seen_at FROM serpapi_key_first_seen "
+            f"WHERE key_fingerprint={ph}", (key_fingerprint,))
+        return row["first_seen_at"] if row else None
+
+    def list_serpapi_key_cutovers(self, limit: int = 50) -> list[dict]:
+        """Recorded key cutovers, newest first (append-only)."""
+        ph = self._AUTH_PLACEHOLDER
+        return self._auth_read_all(
+            "SELECT * FROM serpapi_key_cutovers "
+            f"ORDER BY cutover_at DESC LIMIT {ph}", (int(limit),))
+
+    def latest_serpapi_key_cutover(self) -> dict | None:
+        rows = self.list_serpapi_key_cutovers(limit=1)
+        return rows[0] if rows else None
+
+    def record_serpapi_key_cutover(self, *, cutover_at: datetime,
+                                   key_fingerprint: str, searches_left: int,
+                                   plan_allowance: int | None,
+                                   renewal_date: str | None, checked_at: str,
+                                   reason: str, actor: dict,
+                                   late_reason: str | None = None) -> dict:
+        """Record ONE key rotation. Never called automatically.
+
+        The cutover row and its admin audit row commit together or not at
+        all. Refused: a future time, a time not after the previous cutover,
+        a key that already had a cutover, any reason that looks like it
+        contains a credential, and a time later than this key was first seen
+        running (or no such evidence) without its own ``late_reason``.
+        """
+        now = datetime.now(timezone.utc)
+        if not isinstance(cutover_at, datetime) or cutover_at.tzinfo is None:
+            raise KeyCutoverError(
+                "invalid_time", "cutover_at needs an explicit UTC offset")
+        if cutover_at > now:
+            raise KeyCutoverError("invalid_time",
+                                  "cutover_at cannot be in the future")
+        if (not isinstance(key_fingerprint, str)
+                or not _FINGERPRINT.fullmatch(key_fingerprint)):
+            raise KeyCutoverError(
+                "invalid_key", "key_fingerprint must be 12 hex characters")
+        if (not isinstance(searches_left, int)
+                or isinstance(searches_left, bool) or searches_left < 0):
+            raise KeyCutoverError(
+                "invalid_allowance", "a verified remaining count is required")
+        if not isinstance(reason, str) or not reason.strip():
+            raise KeyCutoverError("invalid_reason", "a reason is required")
+        late_reason = str(late_reason or "").strip()
+        if _SECRET_LIKE.search(reason) or _SECRET_LIKE.search(late_reason):
+            raise KeyCutoverError(
+                "invalid_reason", "the reason looks like it contains a key or "
+                "token; describe the rotation without it")
+        email = str((actor or {}).get("email") or "").strip()
+        if not email:
+            raise KeyCutoverError(
+                "invalid_actor", "an identified administrator is required")
+        record = {
+            "cutover_id": "kco_" + uuid.uuid4().hex[:24],
+            "cutover_at": _utc_stamp(cutover_at),
+            "key_fingerprint": key_fingerprint,
+            "account_searches_left": searches_left,
+            "account_plan_allowance": plan_allowance,
+            "account_renewal_date": renewal_date,
+            "account_checked_at": str(checked_at),
+            "actor_id": (actor or {}).get("user_id"),
+            "actor_email": email,
+            "reason": reason.strip(),
+            "recorded_at": _utc_stamp(now),
+            "key_first_seen_at": None,
+            "late_reason": None,
+        }
+        ph = self._AUTH_PLACEHOLDER
+        with self.privileged_transaction():
+            if self._auth_read_one(
+                    "SELECT cutover_id FROM serpapi_key_cutovers "
+                    f"WHERE key_fingerprint={ph}", (key_fingerprint,)):
+                raise KeyCutoverError(
+                    "key_already_used", "this key already had its cutover; a "
+                    "new one needs a newly rotated key")
+            previous = self.latest_serpapi_key_cutover()
+            if previous and record["cutover_at"] <= previous["cutover_at"]:
+                raise KeyCutoverError(
+                    "not_after_previous", "cutover_at must be later than the "
+                    f"previous cutover ({previous['cutover_at']})")
+            seen = self.serpapi_key_first_seen(key_fingerprint)
+            record["key_first_seen_at"] = seen
+            if seen is None or record["cutover_at"] > seen:
+                if not late_reason:
+                    raise KeyCutoverError(
+                        "late_reason_required",
+                        "cutover_at is later than this key was first seen "
+                        f"running ({seen or 'never recorded'}), so searches "
+                        "it already made would not be counted; use that time, "
+                        "or explain in late_reason")
+                record["late_reason"] = late_reason
+            cols = list(record)
+            self._auth_write(
+                f"INSERT INTO serpapi_key_cutovers ({', '.join(cols)}) "
+                f"VALUES ({', '.join([ph] * len(cols))})",
+                tuple(record[c] for c in cols))
+            self.record_admin_audit(
+                actor, "serpapi.key_cutover", "serpapi_key_cutovers",
+                record["cutover_id"],
+                {"cutover_id": previous["cutover_id"],
+                 "cutover_at": previous["cutover_at"],
+                 "key_fingerprint": previous["key_fingerprint"]}
+                if previous else None, record)
         return record

@@ -178,14 +178,15 @@ class Migration0022Live(_LiveDb):
     def test_fresh_install_applies_every_migration_through_0022(self):
         storage = self.open_storage()
         self.assertEqual(storage.version, load_pg_migrations()[-1][0])
-        # 0023 (reservation settlements) is the latest; 0022 precedes it.
-        self.assertEqual(storage.version, 23)
+        # 0024 (key cutovers) is the latest; 0022 and 0023 precede it.
+        self.assertEqual(storage.version, 24)
         names = [r["filename"] for r in self.admin.execute(
             "SELECT filename FROM schema_migrations ORDER BY version")]
         self.assertEqual(len(names), len(load_pg_migrations()))
-        self.assertEqual(names[-2:], [
+        self.assertEqual(names[-3:], [
             "0022_radio_intelligence.sql",
-            "0023_discovery_reservation_settlements.sql"])
+            "0023_discovery_reservation_settlements.sql",
+            "0024_serpapi_key_cutovers.sql"])
 
     def test_expected_columns_tables_and_indexes(self):
         self.open_storage()
@@ -334,11 +335,11 @@ class Migration0022Live(_LiveDb):
         before = self.admin.execute(
             "SELECT * FROM organizations ORDER BY identity_key").fetchall()
 
-        storage = self.open_storage()          # applies 0022 and 0023 only
-        self.assertEqual(storage.version, 23)
+        storage = self.open_storage()          # applies 0022 to 0024 only
+        self.assertEqual(storage.version, 24)
         self.assertEqual([r["version"] for r in self.admin.execute(
             "SELECT version FROM schema_migrations WHERE version > 21 "
-            "ORDER BY version")], [22, 23])
+            "ORDER BY version")], [22, 23, 24])
         after = self.admin.execute(
             "SELECT * FROM organizations ORDER BY identity_key").fetchall()
         self.assertEqual(len(after), len(before))

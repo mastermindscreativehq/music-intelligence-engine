@@ -97,6 +97,8 @@ DECISIONS = {
     ("POST", "/api/v1/admin/discovery/reservations/{run_id}/settle"): "admin",
     # Radio Station Intelligence v2.
     ("GET", "/api/v1/admin/serpapi/usage"): "admin",
+    ("GET", "/api/v1/admin/serpapi/key-cutovers"): "admin",
+    ("POST", "/api/v1/admin/serpapi/key-cutovers"): "admin",
     ("GET", "/api/v1/admin/stations/queue"): "admin",
     ("GET", "/api/v1/admin/stations/{key}/assessment"): "admin",
     ("POST", "/api/v1/admin/stations/{key}/reassess"): "admin",

@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 
 MIGRATIONS: list[tuple[int, str]] = [
     (1, """
@@ -792,6 +792,56 @@ CREATE TRIGGER IF NOT EXISTS trg_reservation_settlements_no_delete
     BEFORE DELETE ON discovery_reservation_settlements
 BEGIN
     SELECT RAISE(ABORT, 'discovery_reservation_settlements is append-only');
+END;
+"""),
+    # SerpAPI key cutovers (mirrors postgres 0024). Append-only; stores a
+    # truncated one-way fingerprint, never the key.
+    (23, """
+CREATE TABLE IF NOT EXISTS serpapi_key_first_seen (
+    key_fingerprint  TEXT PRIMARY KEY NOT NULL
+                         CHECK (length(key_fingerprint) = 12 AND
+                                key_fingerprint NOT GLOB '*[^0-9a-f]*'),
+    first_seen_at    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS serpapi_key_cutovers (
+    cutover_id              TEXT PRIMARY KEY,
+    cutover_at              TEXT NOT NULL UNIQUE,
+    key_fingerprint         TEXT NOT NULL UNIQUE
+                                CHECK (length(key_fingerprint) = 12 AND
+                                       key_fingerprint NOT GLOB '*[^0-9a-f]*'),
+    account_searches_left   INTEGER NOT NULL CHECK (account_searches_left >= 0),
+    account_plan_allowance  INTEGER,
+    account_renewal_date    TEXT,
+    account_checked_at      TEXT NOT NULL,
+    actor_id                TEXT,
+    actor_email             TEXT NOT NULL CHECK (length(trim(actor_email)) > 0),
+    reason                  TEXT NOT NULL CHECK (length(trim(reason)) > 0),
+    recorded_at             TEXT NOT NULL,
+    key_first_seen_at       TEXT,
+    late_reason             TEXT,
+    CONSTRAINT serpapi_key_cutovers_late_needs_reason CHECK (
+        (key_first_seen_at IS NOT NULL AND cutover_at <= key_first_seen_at)
+        OR (late_reason IS NOT NULL AND length(trim(late_reason)) > 0))
+);
+CREATE TRIGGER IF NOT EXISTS trg_serpapi_key_first_seen_no_update
+    BEFORE UPDATE ON serpapi_key_first_seen
+BEGIN
+    SELECT RAISE(ABORT, 'serpapi_key_first_seen is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_serpapi_key_first_seen_no_delete
+    BEFORE DELETE ON serpapi_key_first_seen
+BEGIN
+    SELECT RAISE(ABORT, 'serpapi_key_first_seen is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_serpapi_key_cutovers_no_update
+    BEFORE UPDATE ON serpapi_key_cutovers
+BEGIN
+    SELECT RAISE(ABORT, 'serpapi_key_cutovers is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_serpapi_key_cutovers_no_delete
+    BEFORE DELETE ON serpapi_key_cutovers
+BEGIN
+    SELECT RAISE(ABORT, 'serpapi_key_cutovers is append-only');
 END;
 """),
 ]

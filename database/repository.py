@@ -113,6 +113,28 @@ class IntelligenceRepository(Protocol):
         """Admin-only settlement with a verified count (append-only trail)."""
         ...
 
+    def note_serpapi_key_first_seen(self, key_fingerprint: str, *,
+                                    seen_at=None) -> None:
+        """Remember when a backend first ran with this key (first call wins)."""
+        ...
+
+    def serpapi_key_first_seen(self, key_fingerprint: str) -> str | None: ...
+
+    def list_serpapi_key_cutovers(self, limit: int = 50) -> list[dict]:
+        """Recorded SerpAPI key rotations, newest first (append-only)."""
+        ...
+
+    def latest_serpapi_key_cutover(self) -> dict | None: ...
+
+    def record_serpapi_key_cutover(self, *, cutover_at, key_fingerprint: str,
+                                   searches_left: int,
+                                   plan_allowance: int | None,
+                                   renewal_date: str | None, checked_at: str,
+                                   reason: str, actor: dict,
+                                   late_reason: str | None = None) -> dict:
+        """Admin-only record of one key rotation; never holds the key."""
+        ...
+
     # -- Phase 8: submission assets + link accessibility ----------------------
 
     def save_track(self, track: dict) -> dict:

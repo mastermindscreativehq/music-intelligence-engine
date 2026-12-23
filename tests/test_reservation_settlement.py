@@ -1014,8 +1014,8 @@ class SqliteV22UpgradesAnExistingDatabase(unittest.TestCase):
             "SELECT name FROM sqlite_master WHERE name = "
             "'discovery_reservation_settlements'").fetchone())
 
-        self.assertEqual(schema.apply_migrations(conn), 22)
-        self.assertEqual(schema.apply_migrations(conn), 22)     # re-run: no-op
+        self.assertEqual(schema.apply_migrations(conn), 23)
+        self.assertEqual(schema.apply_migrations(conn), 23)     # re-run: no-op
         objects = {r["name"]: r["type"] for r in conn.execute(
             "SELECT name, type FROM sqlite_master")}
         for name, kind in (("discovery_reservation_settlements", "table"),
@@ -1047,7 +1047,7 @@ class SqliteV22UpgradesAnExistingDatabase(unittest.TestCase):
         with mock.patch.dict(os.environ, ENV):
             store = PersistenceService(path)
             self.addCleanup(store.close)
-            self.assertEqual(store.version, 22)
+            self.assertEqual(store.version, 23)
             self.assertEqual(sb.compute_state(store).unsettled_reservations, 1)
             out = admin_ops.settle_reservation(
                 store, ADMIN, _rid(1), {"actual_requests": 5, "reason": REASON})
@@ -1099,16 +1099,16 @@ class PostgresMigrations0022And0023Live(_LiveDb):
     def test_fresh_install_and_rerun(self):
         from database.schema_migrations import apply_pg_migrations
         storage = self.open_storage()
-        self.assertEqual(storage.version, 23)
+        self.assertEqual(storage.version, 24)
         self.assert_0023_objects()
         storage.close()
         again = self.open_storage()                     # re-run on startup
-        self.assertEqual(again.version, 23)
-        self.assertEqual(apply_pg_migrations(again._conn), 23)   # and directly
+        self.assertEqual(again.version, 24)
+        self.assertEqual(apply_pg_migrations(again._conn), 24)   # and directly
         count = self.admin.execute(
             "SELECT count(*) AS n FROM schema_migrations WHERE version >= 22"
         ).fetchone()["n"]
-        self.assertEqual(count, 2)
+        self.assertEqual(count, 3)
         self.assert_0023_objects()
 
     def test_upgrade_from_0021_with_existing_discovery_rows(self):
@@ -1135,8 +1135,8 @@ class PostgresMigrations0022And0023Live(_LiveDb):
             "SELECT to_regclass('discovery_reservation_settlements') AS t"
         ).fetchone()["t"])
 
-        storage = self.open_storage()               # applies 0022 and 0023
-        self.assertEqual(storage.version, 23)
+        storage = self.open_storage()               # applies 0022 to 0024
+        self.assertEqual(storage.version, 24)
         self.assertEqual(self.admin.execute(
             "SELECT * FROM discovery_jobs ORDER BY run_id").fetchall(), before)
         self.assert_0023_objects()
@@ -1149,7 +1149,7 @@ class PostgresMigrations0022And0023Live(_LiveDb):
         self.assertEqual(sb.compute_state(storage).unsettled_reservations, 0)
         storage.close()
         rerun = self.open_storage()
-        self.assertEqual(rerun.version, 23)
+        self.assertEqual(rerun.version, 24)
         self.assertEqual(len(rerun.list_reservation_settlements()), 1)
 
 

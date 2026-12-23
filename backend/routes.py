@@ -278,6 +278,10 @@ ROUTE_TABLE = (
     # Radio Station Intelligence v2 (admin session; writes audited).
     ("GET", re.compile(r"^/api/v1/admin/serpapi/usage$"),
      "/api/v1/admin/serpapi/usage", ("account",)),
+    ("GET", re.compile(r"^/api/v1/admin/serpapi/key-cutovers$"),
+     "/api/v1/admin/serpapi/key-cutovers", ()),
+    ("POST", re.compile(r"^/api/v1/admin/serpapi/key-cutovers$"),
+     "/api/v1/admin/serpapi/key-cutovers", ()),
     ("GET", re.compile(r"^/api/v1/admin/stations/queue$"),
      "/api/v1/admin/stations/queue", ("state", "limit", "offset")),
     ("GET", re.compile(r"^/api/v1/admin/stations/(?P<key>[^/]+)/assessment$"),
@@ -1294,6 +1298,13 @@ def _handle(service, method: str, match: re.Match, params: dict,
     if path == "/api/v1/admin/serpapi/usage":
         _require_admin(service, headers)
         return 200, success_body(admin_ops.serpapi_usage(service, flat))
+
+    if path == "/api/v1/admin/serpapi/key-cutovers":
+        actor = _require_admin(service, headers)
+        if method == "POST":
+            return 200, success_body(admin_ops.record_key_cutover(
+                service, actor, _parse_json_body(body) if body else {}))
+        return 200, success_body(admin_ops.key_cutovers(service))
 
     if path == "/api/v1/admin/stations/queue":
         _require_admin(service, headers)
