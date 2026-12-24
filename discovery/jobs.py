@@ -175,6 +175,27 @@ def _base_report(run_id: str, org_type: str, config: dict, started: str, *,
     }
 
 
+def failed_run_requests(exc: BaseException, reserved: int,
+                        org_type: str | None = None) -> int:
+    """Search requests a FAILED run keeps in the spend ledger.
+
+    Radio and DJ runs can fail after they have already searched (enrichment,
+    processing or the database write raised). For them the ledger never
+    releases a reservation on failure: it keeps the larger of the reservation
+    and the attempts the runner reports on the exception (``requests_used``).
+
+    Industry-target runs keep their existing, exact attribution (the runner
+    reports ``requests_used``; a pre-flight failure stays zero-cost).
+    """
+    used = getattr(exc, "requests_used", 0)
+    if not isinstance(used, int) or isinstance(used, bool) or used < 0:
+        used = 0
+    from discovery.serpapi_budget import category_for
+    if org_type is not None and category_for(org_type) == "industry":
+        return used
+    return max(used, int(reserved or 0))
+
+
 def execute_discovery_job(repository, run_id: str, org_type: str,
                           config: dict, *, fetcher: Any = None,
                           started_at: str | None = None,
@@ -191,8 +212,9 @@ def execute_discovery_job(repository, run_id: str, org_type: str,
 
     ``reserved_requests`` is the search budget the caller reserved for this run
     in the spend ledger (see ``discovery.spend``). The runner may not exceed it.
-    A failed run keeps the full reservation, because the spend before the
-    failure is unknown. A not-configured run spent nothing and releases it.
+    A failed radio or DJ run keeps the full reservation (and at least every
+    attempt it issued); industry runs keep their exact attribution. See
+    :func:`failed_run_requests`. A not-configured run spent nothing and releases it.
     """
     started = started_at or utc_now_iso()
     reserved = int(reserved_requests or 0)
@@ -218,13 +240,11 @@ def execute_discovery_job(repository, run_id: str, org_type: str,
         raise
     except Exception as exc:  # never swallow an unexpected failure
         message = f"{type(exc).__name__}: {exc}"
-        used = getattr(exc, "requests_used", 0)
-        if not isinstance(used, int) or isinstance(used, bool) or used < 0:
-            used = 0
         report = _base_report(run_id, org_type, config, started,
                               status="failed", error=message,
                               completed_at=utc_now_iso(),
-                              queries_run=used)
+                              queries_run=failed_run_requests(
+                                  exc, reserved, org_type))
         try:
             repository.record_discovery_job(report)
         except Exception:
@@ -287,8 +307,8 @@ def run_discovery_job(repository, payload: dict, *, fetcher: Any = None,
     # so concurrent submissions cannot both spend the same remaining requests.
     # SpendCapExceeded propagates before any provider is selected.
     from discovery import spend
-    with spend.LEDGER_LOCK:
-        budget = spend.reserve_budget(repository)
+    with spend.ledger_guard(repository):
+        budget = spend.reserve_budget(repository, category=org_type)
         effective_budget = budget if request_budget is None else min(
             budget, max(0, int(request_budget)))
         repository.record_discovery_job(_base_report(

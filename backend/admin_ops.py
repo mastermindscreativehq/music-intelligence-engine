@@ -168,6 +168,85 @@ def _record_ids(value) -> list[str]:
     return ids
 
 
+MIN_OVERRIDE_REASON = 10
+
+
+def _override_reason(payload: dict) -> str | None:
+    raw = payload.get("override_reason")
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise _bad("override_reason must be text")
+    text = " ".join(raw.split())[:1000]
+    if len(text) < MIN_OVERRIDE_REASON:
+        raise _bad(f"override_reason must be at least {MIN_OVERRIDE_REASON} "
+                   "characters")
+    return text
+
+
+def _station_release_gate(storage, actor: dict, category: str, ids: list[str],
+                          tier, override_reason: str | None) -> dict | None:
+    """Radio release gate for stations entering free_pool / pro_pool.
+
+    Eligibility comes ONLY from the stored assessment (evidence). In shadow
+    mode (``MIE_RADIO_ASSESSMENT_ENFORCE`` off) ineligible records are
+    reported as warnings and released as before. With enforcement on, an
+    ineligible record is refused (409) unless ``override_reason`` is given;
+    an override marks each such record ``exceptional_release`` (separately
+    identified, audited as ``vault.release.exceptional``). It never changes
+    any claim status.
+    """
+    if category != "stations" or tier not in ("free_pool", "pro_pool"):
+        return None
+    from discovery.radio.assessment import eligible_for
+    from discovery.radio.reassess import enforcement_enabled
+    evidence = storage.vault_station_evidence(ids)
+    ineligible = []
+    for record_id in ids:
+        ok, failed = eligible_for(
+            (evidence.get(record_id) or {}).get("intelligence_assessment"),
+            tier)
+        if not ok:
+            ineligible.append({"record_id": record_id, "failed": failed})
+    enforced = enforcement_enabled()
+    gate = {"tier": tier, "enforced": enforced,
+            "ineligible": ineligible, "exceptional": [],
+            "override_reason": None}
+    if not ineligible:
+        return gate
+    if not enforced:
+        gate["mode"] = "shadow"
+        return gate
+    if override_reason is None:
+        raise OpError(
+            409, "release_gate_failed",
+            f"{len(ineligible)} station(s) do not meet the {tier} "
+            "requirements; fix the evidence, or release by exception with "
+            "an override_reason", ineligible[:50])
+    gate["exceptional"] = [i["record_id"] for i in ineligible]
+    gate["override_reason"] = override_reason
+    return gate
+
+
+def _apply_exceptional_markers(storage, actor: dict, gate: dict | None,
+                               tier) -> None:
+    if not gate or not gate.get("exceptional"):
+        return
+    from discovery.models import utc_now_iso
+    failed_by_id = {i["record_id"]: i["failed"] for i in gate["ineligible"]}
+    at = utc_now_iso()
+    for record_id in gate["exceptional"]:
+        storage.vault_set_station_meta_key(record_id, "exceptional_release", {
+            "active": True, "tier": tier, "reason": gate["override_reason"],
+            "failed_rules": failed_by_id.get(record_id, []),
+            "released_at": at, "actor_id": actor.get("user_id"),
+        })
+        storage.record_admin_audit(
+            actor, "vault.release.exceptional", "stations", record_id, None,
+            {"tier": tier, "reason": gate["override_reason"],
+             "failed_rules": failed_by_id.get(record_id, [])})
+
+
 def vault_release(storage, actor: dict, payload: dict) -> dict:
     """Move records between tiers and/or (un)assign them, with the Starter cap.
 
@@ -188,6 +267,7 @@ def vault_release(storage, actor: dict, payload: dict) -> dict:
     if tier is None and assignee is None:
         raise _bad("visibility_tier or assigned_user_id is required")
     force = payload.get("force") is True
+    override_reason = _override_reason(payload)
     with storage.privileged_transaction():
         if assignee and storage.auth_get_user_by_id(assignee) is None:
             raise OpError(404, "user_not_found", "unknown assignee")
@@ -196,6 +276,8 @@ def vault_release(storage, actor: dict, payload: dict) -> dict:
         if missing:
             raise OpError(404, "records_not_found",
                           f"{len(missing)} record(s) do not exist", missing[:20])
+        gate = _station_release_gate(storage, actor, category, ids, tier,
+                                     override_reason)
         # A record sits in the Starter pool when it is free_pool and unassigned.
         in_pool = lambda t, a: t == "free_pool" and not a
         current = storage.vault_pool_count(category, "free_pool")
@@ -215,10 +297,19 @@ def vault_release(storage, actor: dict, payload: dict) -> dict:
         after = storage.vault_record_states(category, ids)
         storage.record_admin_audit(
             actor, "vault.release", category, ",".join(ids),
-            before, {"records": after, "forced": force})
+            before, {"records": after, "forced": force,
+                     "release_gate": gate})
+        _apply_exceptional_markers(storage, actor, gate, tier)
+        if category == "stations" and tier == "vault_only":
+            # Back in the vault: an exceptional-release marker no longer
+            # applies (the audit log keeps its history).
+            for record_id, ev in storage.vault_station_evidence(ids).items():
+                if (ev.get("raw_metadata") or {}).get("exceptional_release"):
+                    storage.vault_set_station_meta_key(
+                        record_id, "exceptional_release", None)
         counts = storage.vault_tier_counts(category)
     return {"updated": updated, "category": category, "target_ids": ids,
-            "tier_counts": counts}
+            "tier_counts": counts, "release_gate": gate}
 
 
 # -- discovery requests ------------------------------------------------------
@@ -285,6 +376,7 @@ def fulfil_request(storage, actor: dict, request_id: str, payload: dict) -> dict
     notes = payload.get("admin_notes")
     if notes is not None and not isinstance(notes, str):
         raise _bad("admin_notes must be text")
+    override_reason = _override_reason(payload)
     with storage.privileged_transaction():
         request = storage.get_discovery_request(request_id)
         if request is None:
@@ -303,7 +395,12 @@ def fulfil_request(storage, actor: dict, request_id: str, payload: dict) -> dict
         if taken:
             raise OpError(409, "records_assigned_elsewhere",
                           f"{len(taken)} record(s) are assigned to another user", taken[:20])
+        # Fulfilment hands records to a paying (Pro/Label) user, so stations
+        # must meet the pro_pool requirements (or be released by exception).
+        gate = _station_release_gate(storage, actor, category, ids,
+                                     "pro_pool", override_reason)
         storage.vault_release(category, ids, None, request["user_id"])
+        _apply_exceptional_markers(storage, actor, gate, "assigned")
         changes = {"status": "fulfilled"}
         if notes:
             changes["admin_notes"] = notes.strip()[:2000]
@@ -319,16 +416,36 @@ def fulfil_request(storage, actor: dict, request_id: str, payload: dict) -> dict
 # -- discovery launcher ------------------------------------------------------
 
 def spend_summary(storage) -> dict:
+    """Budget panel data (launcher + dashboard). Never calls SerpAPI.
+
+    ``remaining`` is the TRUE number of searches that can still start today
+    after the daily, rolling 168-hour, billing-cycle and SerpAPI-remaining
+    limits (0 when the allowance is unknown); ``blocked_by`` names the limit
+    that prevents more searches. ``daily_budget``/``used`` keep their meaning
+    (daily limit, used today) for older clients.
+    """
+    from discovery import serpapi_budget as sb
     from discovery import spend
-    day = spend.utc_day()
-    budget = spend.daily_request_budget()
     try:
-        used = spend.requests_recorded_on(storage, day)
-    except spend.SpendCapExceeded:
-        used = budget
-    return {"day": day, "daily_budget": budget, "used": used,
-            "remaining": max(0, budget - used),
-            "per_run_max": spend.SEARCH_REQUESTS_PER_RUN}
+        summary = sb.display_summary(storage)
+    except Exception as exc:  # never break the page over the panel
+        summary = {"day": spend.utc_day(), "allowance_known": False,
+                   "remaining_today": 0, "blocked_by": "config_error",
+                   "blocked_label": sb.LIMIT_LABELS["config_error"],
+                   "blocked_message": f"Live searches are blocked: {exc}.",
+                   "error": str(exc)}
+    daily = summary.get("daily") or {}
+    try:
+        daily_limit = sb.daily_cap()
+    except Exception:
+        daily_limit = None
+    summary.update({
+        "daily_budget": daily.get("limit", daily_limit),
+        "used": daily.get("used"),
+        "remaining": summary.get("remaining_today", 0),
+        "per_run_max": spend.SEARCH_REQUESTS_PER_RUN,
+    })
+    return summary
 
 
 def launch_discovery(storage, actor: dict, payload: dict, submit) -> dict:
@@ -385,6 +502,366 @@ def get_job(storage, run_id: str) -> dict:
     if run is None:
         raise OpError(404, "run_not_found", f"unknown discovery job {run_id!r}")
     return run
+
+
+# -- stale reservation settlement (admin only; never automatic) -------------
+
+# An unfinished reservation younger than this may belong to a job that is
+# still running, whose usage is still growing: it cannot be settled yet.
+SETTLE_MIN_AGE_HOURS = 6
+
+
+def _parse_iso(value):
+    from datetime import datetime, timezone
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def _age_hours(started_at, now) -> float | None:
+    started = _parse_iso(started_at)
+    if started is None:
+        return None
+    return max(0.0, (now - started).total_seconds() / 3600.0)
+
+
+def reservations(storage, params: dict | None = None) -> dict:
+    """Unsettled reservations (oldest first) and recent settlements.
+
+    Every listed reservation is counted in full in the rolling 168-hour
+    budget until it finishes or an administrator settles it.
+    """
+    from datetime import datetime, timezone
+    from discovery.serpapi_budget import SPEND_PROVIDER, category_for
+    params = params or {}
+    limit = _int(params, "limit", 200, 1, 500)
+    now = datetime.now(timezone.utc)
+    items = []
+    for row in storage.list_unsettled_discovery_reservations(limit=limit):
+        age = _age_hours(row.get("started_at"), now)
+        provider = row.get("provider")
+        items.append({
+            "run_id": row.get("run_id"),
+            "organization_type": row.get("organization_type"),
+            "category": category_for(row.get("organization_type")),
+            "status": row.get("status"),
+            "provider": provider,
+            "reserved_requests": int(row.get("queries_run") or 0),
+            "started_at": row.get("started_at"),
+            "age_hours": None if age is None else round(age, 1),
+            "counted_in_budget": provider is None or provider == SPEND_PROVIDER,
+            # Unparseable start: never settleable here (age unknown).
+            "settleable": age is not None and age >= SETTLE_MIN_AGE_HOURS,
+        })
+    return {
+        "unsettled": items,
+        "unsettled_requests": sum(i["reserved_requests"] for i in items
+                                  if i["counted_in_budget"]),
+        "settle_min_age_hours": SETTLE_MIN_AGE_HOURS,
+        "settlements": storage.list_reservation_settlements(limit=20),
+    }
+
+
+def settle_reservation(storage, actor: dict, run_id: str,
+                       payload: dict) -> dict:
+    """Settle ONE unfinished reservation with an administrator-VERIFIED actual
+    search count and a mandatory reason. Nothing is ever settled or released
+    automatically; the verified count is never inferred or defaulted."""
+    from datetime import datetime, timezone
+    from database.vault_store import ReservationSettlementError
+    from discovery import spend
+    payload = payload or {}
+    if "actual_requests" not in payload:
+        raise _bad("actual_requests is required: the verified number of "
+                   "SerpAPI searches this run actually issued")
+    actual = payload.get("actual_requests")
+    if not isinstance(actual, int) or isinstance(actual, bool) or actual < 0:
+        raise _bad("actual_requests must be a whole number >= 0")
+    reason = _reason(payload)
+    if not (actor or {}).get("email"):
+        raise OpError(403, "forbidden", "an identified administrator is required")
+    run = storage.get_discovery_job(run_id)
+    if run is None:
+        raise OpError(404, "run_not_found", f"unknown discovery job {run_id!r}")
+    if run.get("completed_at"):
+        raise OpError(409, "already_finished",
+                      f"discovery job {run_id!r} is already finished "
+                      f"({run.get('status')}); nothing to settle")
+    age = _age_hours(run.get("started_at"), datetime.now(timezone.utc))
+    if age is None or age < SETTLE_MIN_AGE_HOURS:
+        raise OpError(409, "reservation_too_recent",
+                      f"reservations can be settled only after "
+                      f"{SETTLE_MIN_AGE_HOURS} hours (the job may still be "
+                      "running); it stays counted in full until then")
+    codes = {"not_found": 404, "already_finished": 409}
+    try:
+        # Same lock as reservations, so a concurrent reservation never reads
+        # a half-applied settlement (no Account API call is made).
+        with spend.ledger_guard(storage, prefetch=False):
+            record = storage.settle_discovery_reservation(
+                run_id, actual_requests=actual, reason=reason, actor=actor)
+    except ReservationSettlementError as exc:
+        raise OpError(codes.get(exc.code, 400), exc.code, str(exc))
+    except spend.SpendCapExceeded as exc:   # lock busy/lost: nothing written
+        raise OpError(503, "ledger_busy", str(exc))
+    return {"settlement": record}
+
+
+# -- SerpAPI key cutover (admin only; never automatic) ----------------------
+
+def key_cutovers(storage) -> dict:
+    """Recorded key rotations and whether the latest one applies to the key
+    this server is running with. Never calls SerpAPI, never returns a key."""
+    from datetime import datetime, timezone
+    from discovery import serpapi_budget as sb
+    _, latest = sb.load_cutover(storage, datetime.now(timezone.utc))
+    if latest is not None:
+        latest.pop("excluded_requests", None)     # a budget figure; see usage
+    active = sb.active_key_fingerprint()
+    return {"active_key_fingerprint": active,
+            # Use this as cutover_at: when this key first ran here.
+            "active_key_first_seen_at":
+                storage.serpapi_key_first_seen(active) if active else None,
+            "latest": latest,
+            "cutovers": storage.list_serpapi_key_cutovers(limit=50)}
+
+
+def record_key_cutover(storage, actor: dict, payload: dict) -> dict:
+    """Record that the SerpAPI key was rotated.
+
+    The administrator states when the new key went live, confirms its
+    fingerprint and gives a reason. The key this server is RUNNING with must
+    match, and SerpAPI's free Account API must confirm it has searches left:
+    that verified count bounds the key later if the Account API is down.
+    """
+    from datetime import datetime
+    from database.vault_store import KeyCutoverError
+    from discovery import serpapi_budget as sb
+    from discovery import spend
+    payload = payload or {}
+    reason = _reason(payload)
+    late_reason = (_reason(payload, "late_reason")
+                   if payload.get("late_reason") is not None else None)
+    if not (actor or {}).get("email"):
+        raise OpError(403, "forbidden", "an identified administrator is required")
+    try:
+        cutover_at = datetime.fromisoformat(
+            str(payload.get("cutover_at") or "").replace("Z", "+00:00"))
+    except ValueError:
+        cutover_at = None
+    if cutover_at is None or cutover_at.tzinfo is None:
+        raise _bad("cutover_at is required: when the new key went live, as "
+                   "ISO-8601 with a UTC offset")
+    active = sb.active_key_fingerprint()
+    if active is None:
+        raise OpError(409, "no_active_key", "no SerpAPI key is configured")
+    # The submitted value is never echoed: it could be a key pasted by mistake.
+    if payload.get("key_fingerprint") != active:
+        raise OpError(409, "key_mismatch",
+                      "key_fingerprint does not match the key this server is "
+                      "running with; the new key may not be live yet")
+    snap = sb.account_snapshot(force=True)       # outside every lock
+    if snap is None:
+        raise OpError(503, "account_unverified",
+                      "the SerpAPI Account API could not verify this key's "
+                      "allowance; nothing was recorded")
+    if snap.searches_left <= sb.reserve():
+        raise OpError(409, "allowance_exhausted",
+                      f"SerpAPI reports {snap.searches_left} searches left for "
+                      "this key, which is within the reserve; nothing was "
+                      "recorded")
+    try:
+        with spend.ledger_guard(storage, prefetch=False):
+            record = storage.record_serpapi_key_cutover(
+                cutover_at=cutover_at, key_fingerprint=active,
+                searches_left=snap.searches_left,
+                plan_allowance=snap.searches_per_month,
+                renewal_date=snap.renewal_date, checked_at=snap.fetched_at,
+                reason=reason, late_reason=late_reason, actor=actor)
+    except KeyCutoverError as exc:
+        conflict = exc.code in ("key_already_used", "not_after_previous",
+                                "late_reason_required")
+        raise OpError(409 if conflict else 400, exc.code, str(exc))
+    except spend.SpendCapExceeded as exc:   # lock busy/lost: nothing written
+        raise OpError(503, "ledger_busy", str(exc))
+    return {"cutover": record}
+
+
+# -- radio station intelligence ---------------------------------------------
+
+QUEUE_STATES = ("needs_review", "incomplete", "stale", "released_ineligible",
+                "exceptional", "unassessed", "eligible", "rejected", "all")
+
+
+def _reason(payload: dict, field: str = "reason") -> str:
+    raw = payload.get(field)
+    if not isinstance(raw, str) or len(" ".join(raw.split())) < MIN_OVERRIDE_REASON:
+        raise _bad(f"{field} is required (at least {MIN_OVERRIDE_REASON} "
+                   "characters)")
+    return " ".join(raw.split())[:1000]
+
+
+def _queue_item(row: dict) -> dict:
+    assessment = row.get("intelligence_assessment") or None
+    meta = row.get("raw_metadata") or {}
+    item = {
+        "identity_key": row["identity_key"], "name": row.get("name"),
+        "website": row.get("website"),
+        "visibility_tier": row.get("visibility_tier") or "vault_only",
+        "assessment_status": row.get("assessment_status"),
+        "assessed_at": row.get("assessed_at"),
+        "exceptional_release": bool(
+            (meta.get("exceptional_release") or {}).get("active")),
+        "review": meta.get("review"),
+    }
+    if isinstance(assessment, dict):
+        item.update({
+            "score": (assessment.get("score") or {}).get("total"),
+            "missing": assessment.get("missing") or [],
+            "stale": assessment.get("stale") or [],
+            "eligibility": assessment.get("eligibility"),
+        })
+    return item
+
+
+def station_queue(storage, params: dict) -> dict:
+    """Admin review queue for stations, filtered by assessment state."""
+    from discovery.radio.assessment import eligible_for
+    state = params.get("state") or "needs_review"
+    if state not in QUEUE_STATES:
+        raise _bad("state must be one of: " + ", ".join(QUEUE_STATES))
+    limit, offset = _page(params)
+    items = []
+    for row in storage.list_station_assessment_rows():
+        assessment = row.get("intelligence_assessment")
+        status = row.get("assessment_status")
+        tier = row.get("visibility_tier") or "vault_only"
+        item = _queue_item(row)
+        keep = state == "all"
+        if state == "unassessed":
+            keep = not isinstance(assessment, dict)
+        elif state == "needs_review":
+            keep = status in ("NEEDS_REVIEW", "FOUND_UNVERIFIED")
+        elif state == "rejected":
+            keep = status == "REJECTED"
+        elif state == "incomplete":
+            keep = bool(item.get("missing"))
+        elif state == "stale":
+            keep = bool(item.get("stale"))
+        elif state == "exceptional":
+            keep = item["exceptional_release"]
+        elif state == "eligible":
+            keep = isinstance(assessment, dict) and eligible_for(
+                assessment, "free_pool")[0]
+        elif state == "released_ineligible":
+            keep = tier in ("free_pool", "pro_pool") and \
+                not eligible_for(assessment, tier)[0]
+        if keep:
+            items.append(item)
+    return {"state": state, "total": len(items), "limit": limit,
+            "offset": offset, "items": items[offset:offset + limit],
+            "states": list(QUEUE_STATES)}
+
+
+def station_assessment(storage, key: str) -> dict:
+    row = storage.get_station(key)
+    if row is None:
+        raise OpError(404, "station_not_found", f"unknown station {key!r}")
+    meta = row.get("raw_metadata") or {}
+    return {"identity_key": key,
+            "assessment": row.get("intelligence_assessment"),
+            "assessment_status": row.get("assessment_status"),
+            "assessed_at": row.get("assessed_at"),
+            "review": meta.get("review"),
+            "exceptional_release": meta.get("exceptional_release"),
+            "exclusion": meta.get("exclusion")}
+
+
+def station_reassess(storage, actor: dict, key: str, payload: dict, *,
+                     fetcher=None) -> dict:
+    """Reassess from stored evidence, or re-verify (bounded HTTP, no SerpAPI).
+
+    The reassessment runs outside a privileged transaction (it may fetch
+    station pages); the audit row is written first so every action is
+    attributable even if the fetch fails.
+    """
+    from discovery.radio import reassess as ra
+    mode = payload.get("mode") or "stored"
+    if mode not in ("stored", "reverify"):
+        raise _bad("mode must be 'stored' or 'reverify'")
+    if storage.get_station(key) is None:
+        raise OpError(404, "station_not_found", f"unknown station {key!r}")
+    storage.record_admin_audit(actor, f"station.reassess.{mode}", "stations",
+                               key, None, {"mode": mode})
+    if mode == "stored":
+        assessment = ra.reassess_station(storage, key)
+        return {"identity_key": key, "mode": mode, "assessment": assessment}
+    steps = ra.reverify_station(storage, key, fetcher=fetcher)
+    return {"identity_key": key, "mode": mode, **(steps or {})}
+
+
+def station_reject(storage, actor: dict, key: str, payload: dict) -> dict:
+    """Reject (or with ``active: false`` reinstate) via the reversible
+    operator exclusion marker, then reassess. Never deletes anything."""
+    from discovery.models import utc_now_iso
+    from discovery.radio import reassess as ra
+    reason = _reason(payload)
+    active = payload.get("active", True)
+    if not isinstance(active, bool):
+        raise _bad("active must be true or false")
+    with storage.privileged_transaction():
+        evidence = storage.vault_station_evidence([key])
+        if key not in evidence:
+            raise OpError(404, "station_not_found", f"unknown station {key!r}")
+        before = (evidence[key]["raw_metadata"] or {}).get("exclusion")
+        marker = {"active": active, "mechanism": "admin_chamber",
+                  "reason": reason, "applied_at": utc_now_iso()}
+        storage.vault_set_station_meta_key(key, "exclusion", marker)
+        storage.record_admin_audit(
+            actor, "station.reject" if active else "station.reinstate",
+            "stations", key, before, marker)
+    assessment = ra.reassess_station(storage, key)
+    return {"identity_key": key, "exclusion": marker,
+            "assessment_status": (assessment or {}).get("status")}
+
+
+def station_approve(storage, actor: dict, key: str, payload: dict) -> dict:
+    """Record a reviewer's approval next to the assessment.
+
+    Approval NEVER changes a claim status: VERIFIED comes only from evidence.
+    It records who/when/why plus the eligibility at that moment; releasing
+    still goes through the release gate.
+    """
+    from discovery.models import utc_now_iso
+    reason = _reason(payload)
+    with storage.privileged_transaction():
+        evidence = storage.vault_station_evidence([key])
+        if key not in evidence:
+            raise OpError(404, "station_not_found", f"unknown station {key!r}")
+        assessment = evidence[key]["intelligence_assessment"]
+        if not isinstance(assessment, dict):
+            raise OpError(409, "not_assessed",
+                          "reassess the station before approving it")
+        review = {"decision": "approved", "reason": reason,
+                  "at": utc_now_iso(),
+                  "assessment_status": assessment.get("status"),
+                  "assessed_at": assessment.get("assessed_at"),
+                  "eligibility_at_approval": assessment.get("eligibility")}
+        before = (evidence[key]["raw_metadata"] or {}).get("review")
+        storage.vault_set_station_meta_key(key, "review", review)
+        storage.record_admin_audit(actor, "station.approve", "stations", key,
+                                   before, review)
+    return {"identity_key": key, "review": review}
+
+
+def serpapi_usage(storage, params: dict) -> dict:
+    from discovery import serpapi_budget as sb
+    check = str(params.get("account") or "").lower() in ("1", "true", "yes")
+    return sb.usage_report(storage, check_account=check)
 
 
 # -- audit -------------------------------------------------------------------

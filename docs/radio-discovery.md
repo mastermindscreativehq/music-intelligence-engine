@@ -237,3 +237,131 @@ Public pages only; robots.txt respected; rate-limited; bounded depth; no
 authentication/paywall/CAPTCHA bypass; no private personal data targeted —
 business/role contact info only; no stealth mechanisms; user-agent identifies
 the tool honestly.
+
+## 20. Radio Station Intelligence v2 (evidence assessment, budget, rotation)
+
+The pipeline now runs four separate stages: **discovery** (SerpAPI, unchanged
+provider), **enrichment** (station-page fetches, unchanged), **assessment**
+(`discovery/radio/assessment.py`, pure, writes only the assessment columns)
+and **release eligibility** (`backend/admin_ops.vault_release`).
+
+### Assessment
+
+Each claim (station identity, official website, broadcast activity, location,
+genres/formats, every contact, submission route) carries `status`
+(VERIFIED / FOUND_UNVERIFIED / NEEDS_REVIEW / REJECTED, or NOT_FOUND),
+`value`, `sources`, `method`, `observed_at`, `stale` and `reasons`.
+Freshness thresholds (days): identity 180, website 90, activity 90,
+location 365, genres/formats 365, contacts 180, submission routes 90. Stale
+evidence becomes NEEDS_REVIEW until re-verified.
+
+Score: weighted points (identity 25, activity 15, route 15, website 10,
+location 10, genres/formats 10, contact 10, freshness 5), integer
+round-half-up, capped at 55 when identity is FOUND_UNVERIFIED and 35 for any
+other non-VERIFIED identity, so classification strength never compensates for
+missing identity evidence.
+
+Eligibility:
+* Starter pool: identity, website and activity VERIFIED (and fresh), plus at
+  least one VERIFIED contact or submission route; not excluded.
+* Pro pool: the Starter rules plus a VERIFIED submission route or a VERIFIED
+  named music/programme contact.
+
+`MIE_RADIO_ASSESSMENT_ENFORCE` off (default) = shadow mode: assessments are
+stored and shown to admins; badges and releases behave as before. On =
+"verified" badges and the release gate follow the assessment.
+
+Admin actions (all audited): reassess from stored evidence, re-verify (bounded
+refetch of the station's own pages; never a SerpAPI search), approve (records
+a reviewer note; never changes a claim status), reject (reversible exclusion).
+An ineligible release needs `override_reason` (10+ characters); it sets
+`raw_metadata.exceptional_release` and writes a `vault.release.exceptional`
+audit row, so exceptional releases stay separately identifiable.
+
+Existing records: `python -m discovery.radio.reassess --dry-run` reports the
+transitions without writing; `--write` stores assessments only (no fact is
+changed, nothing is deleted or downgraded in place). Both default to the
+local SQLite database (`MIE_DATABASE_PATH`); Postgres needs
+`--allow-postgres`.
+
+### SerpAPI budget (fail closed)
+
+`discovery/serpapi_budget.py` enforces three limits together; the smallest wins:
+
+1. **Daily**: `MIE_SERPAPI_DAILY_REQUEST_BUDGET` (default 8).
+2. **Rolling 168 hours**: `MIE_SERPAPI_WEEKLY_REQUEST_BUDGET` (default 56) in
+   any sliding 168-hour window on UTC timestamps (not calendar days). At
+   reservation time `t`, the window is `(t - 168h, t]`: every FINISHED
+   SerpAPI ledger row whose `completed_at` is strictly after `t - 168h`
+   counts (exactly `t - 168h` is outside), plus EVERY unfinished reservation
+   (no `completed_at`: queued, running, or stranded by a restart) at its full
+   reserved count, whatever its age, until it finishes or is settled. No run
+   length is assumed. A reservation is granted at most `56 - used`, so
+   `used + granted <= 56` always holds.
+3. **Billing cycle (absolute ceiling)**: the SerpAPI plan allowance from the
+   free Account API (`searches_per_month`, `plan_searches_left`) and/or
+   `MIE_SERPAPI_MONTHLY_REQUEST_BUDGET` (per billing cycle; the smaller wins).
+   Usage is counted from the actual cycle start, derived from the Account
+   API's `plan_renewal_date` (else `MIE_SERPAPI_BILLING_CYCLE_DAY`, else the
+   trailing 31 days, which over-counts and is therefore safe). A cycle is
+   `[previous renewal day, renewal day)` in UTC days: the renewal day itself
+   belongs to the next cycle. With no
+   allowance at all, no live search starts.
+
+At every reservation, `D = max(0, min(daily, (56 - used in the rolling 168
+hours) + used today, cycle allowance - used(cycle start..yesterday), Account
+API remaining + used today - reserve))`, and at most `D - used today` can
+start. That is never more than the rolling-window room, so no 168-hour period
+and no billing cycle can be exceeded; room that leaves the window during the
+day becomes usable as soon as it leaves. The reservation read and write run
+inside one lock (a PostgreSQL advisory lock across processes), so concurrent
+processes cannot both take the last searches. Only whitelisted Account
+API fields are read; the key and e-mail are never logged, stored or returned.
+`D` is split by `MIE_SERPAPI_SHARE_*` with the largest-remainder method
+(ties: dj, industry, radio). Each category is limited to its share until
+`MIE_SERPAPI_POOL_RELEASE_HOUR` (UTC), then unused shares are pooled. Every
+live attempt (errors and retries included) is counted; cache hits are free.
+`python -m discovery.serpapi_budget [--account]` prints the state.
+
+### Stale reservations and manual settlement
+
+A job reserves its searches when queued; the in-memory worker never
+re-queues after a restart, so a restart can strand a row as queued/running
+forever with uncertain usage. Such a reservation stays counted in full (see
+above) and is listed, with its age and reserved count, in the admin console
+(Discovery tab, "Unsettled reservations";
+`GET /api/v1/admin/discovery/reservations`). Nothing settles or releases it
+automatically.
+
+An administrator settles one with
+`POST /api/v1/admin/discovery/reservations/{run_id}/settle`
+`{"actual_requests": n, "reason": "..."}`:
+
+* admin session only (automation tokens and non-admins are refused);
+* `actual_requests` is the VERIFIED count (e.g. from the SerpAPI dashboard
+  search history), a whole number `0..reserved`; it is required and never
+  defaulted; `reason` is required (10+ characters);
+* only unfinished reservations at least 6 hours old (younger jobs may still
+  be running); a finished or already-settled row is refused (409);
+* in one transaction: the row becomes `settled` with `queries_run = n` and
+  `completed_at = settlement time` (so the verified count stays in the
+  rolling window for the next 168 hours, never less than real usage; daily
+  and cycle usage stay on its start day), an append-only record goes to
+  `discovery_reservation_settlements` (reserved, actual, administrator,
+  time, reason; UPDATE/DELETE/TRUNCATE refused by triggers), and the admin
+  audit log names the administrator. A late worker write never overwrites a
+  settled row.
+
+### Rotation (n8n)
+
+`POST /api/v1/discovery/radio/rotation` (automation token) picks the next
+cells of genre x country x station type x format x intent (fresh cells first,
+a cooldown of `MIE_RADIO_ROTATION_COOLDOWN_DAYS`, never a cell already queued
+today) and queues one radio job per cell within the radio share.
+`n8n/workflows/mie-daily-station-discovery.json` calls it and polls each run.
+Its "Check rotation response" node continues only on 202; a 429 (budget or
+rate limit) ends on the explicit "Blocked: budget or rate limit (no
+discovery)" branch; 401/403/404/5xx, any other status and network errors or
+timeouts fail the execution visibly, with redacted error text (no tokens).
+Rotation jobs use `MIE_RADIO_QUERIES_PER_CELL` cell-specific queries and skip
+re-fetching domains that already have a fresh assessment.

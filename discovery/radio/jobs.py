@@ -31,10 +31,12 @@ from typing import Any
 
 from discovery.djs.http_provider import DiscoveryProviderNotConfigured
 from discovery.models import DiscoveryRequest
-from discovery.spend import requests_issued
+from discovery.spend import note_requests_used, requests_issued
 from discovery.radio.enrich_pipeline import EnrichmentEngine
 from discovery.radio.pipeline import RadioDiscoveryEngine
 from discovery.radio.qualify import QUALIFIED, REJECTED
+from discovery.radio.queries import build_cell_queries
+from discovery.radio.rotation import cell_from_patterns, queries_per_cell
 from discovery.radio.selector import select_radio_discovery_provider
 
 from stations.service import ingest_station_discovery
@@ -76,9 +78,34 @@ def run_radio_discovery_job(repository, config: dict, *,
             "see .env.example")
     if request_budget is not None:
         provider.request_budget = request_budget
+    try:
+        return _run_with_provider(repository, provider, config, fetcher)
+    except Exception as exc:
+        # Searches already issued stay counted even when enrichment,
+        # processing or the database write fails afterwards.
+        note_requests_used(exc, provider)
+        raise
 
+
+def _run_with_provider(repository, provider, config: dict,
+                       fetcher: Any) -> dict:
+    # The reserved ``patterns`` lane may carry one rotation cell
+    # ("rotation:<cell key>"); it shapes query wording only and is never a
+    # fact about any station. Unknown pattern values are ignored.
+    config = dict(config)
+    cell = cell_from_patterns(config.pop("patterns", None))
     request = DiscoveryRequest.from_dict(config)
+    # Metering: cache hits cost nothing; every live attempt is recorded.
+    if hasattr(repository, "record_serpapi_usage"):
+        provider.usage_sink = repository
+        provider.rotation_cell = cell.key if cell else None
     engine = RadioDiscoveryEngine(provider, fetcher=fetcher)
+    if cell is not None:
+        # Rotation jobs: cell-specific wording, and freshly assessed domains
+        # are not re-fetched. Manual/admin jobs keep the existing behaviour.
+        engine.query_override = build_cell_queries(
+            request, cell, queries_per_cell())
+        engine.skip_domains = _fresh_known_domains(repository)
     discovery = engine.run(request)
 
     # The post-fetch hard gate decides what is stored: only records whose
@@ -115,6 +142,23 @@ def run_radio_discovery_job(repository, config: dict, *,
     enriched = enrichment.enrich_records(qualified + needs_review)
 
     ingest = ingest_station_discovery(repository, enriched.records)
+    # Assessment stage (separate from discovery/enrichment): assess each
+    # ingested station from its STORED evidence and write only the
+    # assessment columns. A failure here never fails the run.
+    assessed = 0
+    assessment_failures = 0
+    if hasattr(repository, "set_station_assessment"):
+        from discovery.radio.reassess import reassess_station
+        from stations.service import _identity_string
+        for record in enriched.records:
+            key = _identity_string(record)
+            if not key:
+                continue
+            try:
+                if reassess_station(repository, key) is not None:
+                    assessed += 1
+            except Exception:
+                assessment_failures += 1
     # Only provider-stage failures are search failures. Homepage/priority-page
     # fetch failures from the pipeline are counted under their own category.
     all_failures = list(getattr(discovery, "failures", None) or [])
@@ -140,5 +184,36 @@ def run_radio_discovery_job(repository, config: dict, *,
         "failure_categories": {"provider": provider_failures,
                                "pipeline": pipeline_failures,
                                "enrichment": enriched.failure_count,
-                               "ingest": len(ingest.get("failures") or [])},
+                               "ingest": len(ingest.get("failures") or []),
+                               "assessment": assessment_failures},
+        "assessed": assessed,
+        "cache_hits": int(getattr(provider, "cache_hits", 0) or 0),
+        "rotation_cell": cell.key if cell else None,
+        "skipped_known_domains": list(engine.skipped_known),
     }
+
+
+def _fresh_known_domains(repository) -> set[str]:
+    """Canonical domains already stored with a FRESH assessment.
+
+    These are not fetched again by discovery (HTTP saving only). Stale or
+    never-assessed stations are fetched normally so they can be refreshed.
+    """
+    if not hasattr(repository, "list_station_assessment_rows"):
+        return set()
+    from datetime import datetime, timedelta, timezone
+    from discovery.radio.assessment import FRESHNESS_DAYS, _parse_ts
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        days=FRESHNESS_DAYS["official_website"])
+    out: set[str] = set()
+    try:
+        rows = repository.list_station_assessment_rows()
+    except Exception:
+        return set()
+    for row in rows:
+        assessed = _parse_ts(row.get("assessed_at"))
+        domain = row.get("domain")
+        if domain and assessed is not None and assessed >= cutoff \
+                and not (row.get("intelligence_assessment") or {}).get("stale"):
+            out.add(domain)
+    return out

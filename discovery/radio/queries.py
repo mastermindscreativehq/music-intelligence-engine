@@ -95,6 +95,33 @@ def _intents() -> list[str]:
     return list(_INTENT_PHRASES)
 
 
+def build_cell_queries(request: DiscoveryRequest, cell, limit: int) -> list[str]:
+    """Queries for one rotation cell (see ``discovery.radio.rotation``).
+
+    The cell's intent and broadcast format shape the wording; geography and
+    station type come from the request (the rotation job sets them from the
+    cell). Deterministic and capped at ``limit``.
+    """
+    from discovery.radio.rotation import NONE
+    geo = " ".join(p for p in (request.city, request.state_or_region,
+                               request.country) if p)
+    genre = request.genre or (cell.genre if cell.genre != NONE else "")
+    station_type = request.station_type or cell.station_type
+    fmt = cell.format if cell.format != NONE else ""
+    head = " ".join(p for p in (genre, station_type, "radio station") if p)
+    variants = [
+        f"{head} {fmt} {cell.intent} {geo}",
+        f"{genre} radio {fmt or 'show'} {cell.intent} {geo}",
+        f"{head} {cell.intent} contact {geo}",
+    ]
+    queries: list[str] = []
+    for text in variants:
+        collapsed = " ".join(text.split())
+        if collapsed and collapsed not in queries:
+            queries.append(collapsed)
+    return queries[:max(1, limit)]
+
+
 def build_radio_queries(request: DiscoveryRequest) -> list[str]:
     """Deterministic, submission-targeted radio station queries.
 

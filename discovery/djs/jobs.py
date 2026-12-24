@@ -56,8 +56,8 @@ def begin_sync_discover(repository, provider, request) -> SyncDiscoverRun:
     from discovery.models import utc_now_iso
     started = utc_now_iso()
     config = request.to_dict()
-    with spend.LEDGER_LOCK:
-        budget = spend.reserve_budget(repository)
+    with spend.ledger_guard(repository):
+        budget = spend.reserve_budget(repository, category="dj")
         run_id = spend.open_sync_run(repository, budget, config, started)
     provider.request_budget = budget
     return SyncDiscoverRun(run_id=run_id, started_at=started,
@@ -68,13 +68,20 @@ def finish_sync_discover(repository, run: SyncDiscoverRun, provider, *,
                          status: str, error: str | None = None,
                          candidates: int = 0, ingested: int = 0,
                          duplicates: int = 0, failures: int = 0) -> None:
-    """Replace the reservation with the requests actually issued."""
+    """Replace the reservation with the requests actually issued.
+
+    A ``failed`` call never releases its reservation: it keeps the larger of
+    the reservation and the requests issued.
+    """
     from discovery import spend
     from discovery.models import utc_now_iso
+    queries = spend.requests_issued(provider, default=run.budget)
+    if status == "failed":
+        queries = max(queries, int(run.budget))
     repository.record_discovery_job(spend.sync_report(
         run_id=run.run_id, started_at=run.started_at, config=run.config,
         status=status, provider=spend.provider_label(provider),
-        queries_run=spend.requests_issued(provider, default=run.budget),
+        queries_run=queries,
         completed_at=utc_now_iso(), error=error, candidates=candidates,
         ingested=ingested, duplicates=duplicates, failures=failures))
 
@@ -102,8 +109,15 @@ def run_dj_discovery_job(repository, config: dict, *, fetcher: Any = None,
 
     request = DiscoveryRequest.from_dict(config)
     engine = DjsDiscoveryEngine(provider, fetcher=fetcher)
-    result = engine.run(request)
-    ingest = ingest_dj_discovery(repository, result.records)
+    try:
+        result = engine.run(request)
+        ingest = ingest_dj_discovery(repository, result.records)
+    except Exception as exc:
+        # Accounting only: searches already issued stay counted when the
+        # run fails afterwards (e.g. the database write).
+        from discovery.spend import note_requests_used
+        note_requests_used(exc, provider)
+        raise
     return {
         "provider": _provider_label(provider),
         "queries_run": requests_issued(provider, default=len(result.queries)),

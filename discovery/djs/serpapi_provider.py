@@ -217,6 +217,19 @@ class SerpApiSearchDjsProvider:
             pass
         return None
 
+    def _geo_params(self, request: DiscoveryRequest) -> dict:
+        """SerpAPI geo-targeting parameters for one request.
+
+        Unchanged DJ behaviour: only US requests are geo-targeted. Twin
+        providers may override this hook (the radio provider adds more
+        countries) without touching transport or parsing.
+        """
+        country_norm = (request.country or "").strip().lower()
+        if country_norm in {"us", "usa", "united states", "united states of america"}:
+            loc_parts = [p for p in (request.city, request.state_or_region, "United States") if p]
+            return {"gl": "us", "hl": "en", "location": ", ".join(loc_parts)}
+        return {}
+
     def search(
         self, request: DiscoveryRequest, queries: Sequence[str],
         *,
@@ -244,12 +257,7 @@ class SerpApiSearchDjsProvider:
             seen_queries.add(norm_q)
             params = {"engine": "google", "q": query,
                       "api_key": self._api_key}
-            country_norm = (request.country or "").strip().lower()
-            if country_norm in {"us", "usa", "united states", "united states of america"}:
-                params["gl"] = "us"
-                params["hl"] = "en"
-                loc_parts = [p for p in (request.city, request.state_or_region, "United States") if p]
-                params["location"] = ", ".join(loc_parts)
+            params.update(self._geo_params(request))
             sep = "&" if "?" in self.base_url else "?"
             url = f"{self.base_url}{sep}{urlencode(params)}"
             attempt = 0

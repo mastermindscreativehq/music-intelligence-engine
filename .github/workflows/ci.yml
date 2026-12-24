@@ -24,7 +24,8 @@ jobs:
 
     services:
       postgres:
-        image: postgres:16-alpine
+        # Same major version as production.
+        image: postgres:17-alpine
         env:
           # Throwaway container, reachable only from this job.
           POSTGRES_PASSWORD: ci-throwaway-superuser
@@ -47,7 +48,8 @@ jobs:
       MIE_AUTOMATION_TOKEN: ""
       # Live PostgreSQL tests: the service container above, as a role that
       # owns its tables but is neither superuser nor BYPASSRLS (like
-      # production's backend role for RLS purposes).
+      # production's backend role for RLS purposes). It may create databases
+      # because some tests need one each: the spend lock is database-wide.
       MIE_TEST_PG_DSN: postgresql://mie_app:ci-throwaway-app@localhost:5432/mie_tests
       PGPASSWORD: ci-throwaway-superuser
       PYTHONDONTWRITEBYTECODE: "1"
@@ -86,13 +88,17 @@ jobs:
       - name: Prepare a Supabase-like test database
         run: |
           psql -h localhost -U postgres -v ON_ERROR_STOP=1 <<'SQL'
-          CREATE ROLE mie_app LOGIN PASSWORD 'ci-throwaway-app' NOSUPERUSER NOBYPASSRLS NOCREATEROLE;
+          CREATE ROLE mie_app LOGIN PASSWORD 'ci-throwaway-app' NOSUPERUSER NOBYPASSRLS NOCREATEROLE CREATEDB;
           CREATE DATABASE mie_tests OWNER mie_app;
           CREATE ROLE anon NOLOGIN NOBYPASSRLS;
           CREATE ROLE authenticated NOLOGIN NOBYPASSRLS;
           CREATE ROLE service_role NOLOGIN BYPASSRLS;
           -- As on Supabase, the table owner can switch to the API roles.
           GRANT anon, authenticated, service_role TO mie_app;
+          -- mie_app may not stop a superuser's autovacuum worker, so one running
+          -- in a test's database would make dropping that database fail.
+          ALTER SYSTEM SET autovacuum = off;
+          SELECT pg_reload_conf();
           SQL
 
       - name: JavaScript syntax check

@@ -41,6 +41,51 @@ def isolate_production_database() -> None:
             _captured.setdefault(var, value.strip())
         os.environ[var] = ""
     isolate_provider_credentials()
+    isolate_serpapi_budget()
+
+
+# SerpAPI budget settings. Production fails closed without an explicit
+# monthly budget or a readable Account API allowance; the suite never calls
+# the Account API, so legacy tests get a large explicit monthly budget, no
+# pool-release hour and no reserve. Tests of the budget itself override these
+# with mock.patch.dict. Values already set in .env are replaced too, so a
+# developer's local configuration can never change test outcomes.
+TEST_BUDGET_DEFAULTS = {
+    "MIE_SERPAPI_MONTHLY_REQUEST_BUDGET": "100000",
+    "MIE_SERPAPI_POOL_RELEASE_HOUR": "0",
+    "MIE_SERPAPI_RESERVE": "0",
+    "MIE_SERPAPI_SHARE_DJ": "", "MIE_SERPAPI_SHARE_INDUSTRY": "",
+    "MIE_SERPAPI_SHARE_RADIO": "",
+    "MIE_SERPAPI_ACCOUNT_URL": "", "MIE_SERPAPI_CACHE_TTL_DAYS": "",
+    # Daily limit 8 and weekly 56 are the code defaults; the billing-cycle
+    # day is unset (trailing 31 days). Blank so host env cannot leak in.
+    "MIE_SERPAPI_DAILY_REQUEST_BUDGET": "",
+    "MIE_SERPAPI_WEEKLY_REQUEST_BUDGET": "",
+    "MIE_SERPAPI_BILLING_CYCLE_DAY": "",
+    "MIE_RADIO_ASSESSMENT_ENFORCE": "",
+}
+
+
+class OfflineAccountFetcher:
+    """Account API stand-in: the suite never contacts SerpAPI.
+
+    Installed process-wide (module state survives ``clear=True`` env
+    patches), so a test that wipes the budget env fails closed instead of
+    attempting a live ``account.json`` request.
+    """
+
+    def fetch(self, url, timeout=None, **_kwargs):
+        from crawler.http import FetchResult
+        return FetchResult(url="https://serpapi.invalid/account.json",
+                           error_kind="offline",
+                           error_message="tests never call the Account API")
+
+
+def isolate_serpapi_budget() -> None:
+    for var, value in TEST_BUDGET_DEFAULTS.items():
+        os.environ[var] = value
+    from discovery import serpapi_budget
+    serpapi_budget.set_account_fetcher(OfflineAccountFetcher())
 
 
 # Live search-provider settings. When any of these is set, discovery selects

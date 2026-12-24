@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 23
 
 MIGRATIONS: list[tuple[int, str]] = [
     (1, """
@@ -705,6 +705,144 @@ CREATE TABLE IF NOT EXISTS admin_audit_log (
 );
 CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit_log(created_at);
 CREATE INDEX IF NOT EXISTS idx_admin_audit_action ON admin_audit_log(action);
+"""),
+    # Radio Station Intelligence v2: additive assessment columns, SerpAPI
+    # attempt ledger and query cache (mirrors postgres 0022).
+    (21, """
+ALTER TABLE stations ADD COLUMN intelligence_assessment TEXT;
+ALTER TABLE stations ADD COLUMN assessment_status TEXT;
+ALTER TABLE stations ADD COLUMN assessed_at TEXT;
+CREATE INDEX IF NOT EXISTS idx_stations_assessment_status
+    ON stations(assessment_status);
+CREATE TABLE IF NOT EXISTS serpapi_usage (
+    usage_id      TEXT PRIMARY KEY,
+    occurred_at   TEXT NOT NULL,
+    day           TEXT NOT NULL,
+    category      TEXT NOT NULL,
+    run_id        TEXT,
+    query_hash    TEXT NOT NULL,
+    rotation_cell TEXT,
+    attempt       INTEGER NOT NULL DEFAULT 0,
+    outcome       TEXT NOT NULL CHECK (outcome IN
+                      ('live_ok', 'live_error', 'retry', 'cache_hit')),
+    http_status   INTEGER,
+    error_kind    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_serpapi_usage_day ON serpapi_usage(day);
+CREATE INDEX IF NOT EXISTS idx_serpapi_usage_cell ON serpapi_usage(rotation_cell);
+CREATE TABLE IF NOT EXISTS serpapi_query_cache (
+    cache_key   TEXT PRIMARY KEY,
+    query       TEXT NOT NULL,
+    params      TEXT NOT NULL,
+    results     TEXT NOT NULL,
+    fetched_at  TEXT NOT NULL,
+    expires_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_serpapi_cache_expires ON serpapi_query_cache(expires_at);
+"""),
+    # Manual settlement of stale SerpAPI reservations (mirrors postgres
+    # 0023). Append-only: UPDATE and DELETE are refused by triggers.
+    (22, """
+CREATE TABLE IF NOT EXISTS discovery_reservation_settlements (
+    settlement_id      TEXT PRIMARY KEY,
+    run_id             TEXT NOT NULL UNIQUE,
+    organization_type  TEXT NOT NULL,
+    prior_status       TEXT NOT NULL,
+    started_at         TEXT NOT NULL,
+    reserved_requests  INTEGER NOT NULL CHECK (reserved_requests >= 0),
+    actual_requests    INTEGER NOT NULL CHECK (actual_requests >= 0
+                           AND actual_requests <= reserved_requests),
+    actor_id           TEXT,
+    actor_email        TEXT NOT NULL CHECK (length(trim(actor_email)) > 0),
+    reason             TEXT NOT NULL CHECK (length(trim(reason)) > 0),
+    settled_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reservation_settlements_settled
+    ON discovery_reservation_settlements(settled_at);
+-- Same definition as v8 (a no-op on any real database), so a partial
+-- database that never had the ledger still migrates.
+CREATE TABLE IF NOT EXISTS discovery_jobs (
+    run_id             TEXT PRIMARY KEY,   -- 'job_<24hex>' (opaque)
+    organization_type  TEXT NOT NULL,      -- 'dj' today; future target types
+    config             TEXT NOT NULL,      -- JSON job configuration
+    provider           TEXT,               -- 'serpapi_google' | 'djs_http_search:<host>' | ...
+    status             TEXT NOT NULL,      -- queued | running | completed |
+                                           -- completed_with_failures |
+                                           -- not_configured | failed
+    queries_run        INTEGER NOT NULL DEFAULT 0,
+    candidates_found   INTEGER NOT NULL DEFAULT 0,
+    records_ingested   INTEGER NOT NULL DEFAULT 0,
+    duplicates         INTEGER NOT NULL DEFAULT 0,
+    failures           INTEGER NOT NULL DEFAULT 0,
+    error_message      TEXT,
+    started_at         TEXT NOT NULL,
+    completed_at       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_discovery_jobs_unfinished
+    ON discovery_jobs(started_at)
+    WHERE completed_at IS NULL OR completed_at = '';
+CREATE INDEX IF NOT EXISTS idx_discovery_jobs_completed
+    ON discovery_jobs(completed_at);
+CREATE TRIGGER IF NOT EXISTS trg_reservation_settlements_no_update
+    BEFORE UPDATE ON discovery_reservation_settlements
+BEGIN
+    SELECT RAISE(ABORT, 'discovery_reservation_settlements is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_reservation_settlements_no_delete
+    BEFORE DELETE ON discovery_reservation_settlements
+BEGIN
+    SELECT RAISE(ABORT, 'discovery_reservation_settlements is append-only');
+END;
+"""),
+    # SerpAPI key cutovers (mirrors postgres 0024). Append-only; stores a
+    # truncated one-way fingerprint, never the key.
+    (23, """
+CREATE TABLE IF NOT EXISTS serpapi_key_first_seen (
+    key_fingerprint  TEXT PRIMARY KEY NOT NULL
+                         CHECK (length(key_fingerprint) = 12 AND
+                                key_fingerprint NOT GLOB '*[^0-9a-f]*'),
+    first_seen_at    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS serpapi_key_cutovers (
+    cutover_id              TEXT PRIMARY KEY,
+    cutover_at              TEXT NOT NULL UNIQUE,
+    key_fingerprint         TEXT NOT NULL UNIQUE
+                                CHECK (length(key_fingerprint) = 12 AND
+                                       key_fingerprint NOT GLOB '*[^0-9a-f]*'),
+    account_searches_left   INTEGER NOT NULL CHECK (account_searches_left >= 0),
+    account_plan_allowance  INTEGER,
+    account_renewal_date    TEXT,
+    account_checked_at      TEXT NOT NULL,
+    actor_id                TEXT,
+    actor_email             TEXT NOT NULL CHECK (length(trim(actor_email)) > 0),
+    reason                  TEXT NOT NULL CHECK (length(trim(reason)) > 0),
+    recorded_at             TEXT NOT NULL,
+    key_first_seen_at       TEXT,
+    late_reason             TEXT,
+    CONSTRAINT serpapi_key_cutovers_late_needs_reason CHECK (
+        (key_first_seen_at IS NOT NULL AND cutover_at <= key_first_seen_at)
+        OR (late_reason IS NOT NULL AND length(trim(late_reason)) > 0))
+);
+CREATE TRIGGER IF NOT EXISTS trg_serpapi_key_first_seen_no_update
+    BEFORE UPDATE ON serpapi_key_first_seen
+BEGIN
+    SELECT RAISE(ABORT, 'serpapi_key_first_seen is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_serpapi_key_first_seen_no_delete
+    BEFORE DELETE ON serpapi_key_first_seen
+BEGIN
+    SELECT RAISE(ABORT, 'serpapi_key_first_seen is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_serpapi_key_cutovers_no_update
+    BEFORE UPDATE ON serpapi_key_cutovers
+BEGIN
+    SELECT RAISE(ABORT, 'serpapi_key_cutovers is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_serpapi_key_cutovers_no_delete
+    BEFORE DELETE ON serpapi_key_cutovers
+BEGIN
+    SELECT RAISE(ABORT, 'serpapi_key_cutovers is append-only');
+END;
 """),
 ]
 

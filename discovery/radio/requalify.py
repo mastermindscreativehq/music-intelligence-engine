@@ -636,9 +636,13 @@ def requalify_record(
             f"{'/' + str(result.status) if result.status else ''}); retrying")
         _beat(target, 0.0, _budget_left())
 
+    # The configured cap is reported alongside the measured wait: the wait can
+    # overshoot the cap when the scheduler wakes the watcher late, but the
+    # limit the operator set (and can raise) is fixed.
+    home_wall_limit = min(float(fetch_timeout), _budget_left())
     home_fetch = fetch_with_retries(
         fetcher, target,
-        wall_timeout=min(float(fetch_timeout), _budget_left()),
+        wall_timeout=home_wall_limit,
         socket_timeout=min(float(fetch_timeout), _budget_left()),
         retry_attempts=retry_attempts,
         retry_backoff=retry_backoff,
@@ -649,7 +653,8 @@ def requalify_record(
         return _empty_outcome(
             station, verdict=NEEDS_REVIEW, kind="fetch_timeout",
             reason=(f"gave up after {home_fetch.waited:.1f}s waiting for "
-                    f"{target} (per-site limit reached); the site may be slow "
+                    f"{target} (wall-clock limit of "
+                    f"{round(home_wall_limit, 2):g}s reached); the site may be slow "
                     "or unreachable, which is not evidence it is not a "
                     "station"),
             target=target, determinism=NETWORK_REQUIRED, evidence=pre.evidence,

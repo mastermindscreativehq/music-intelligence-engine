@@ -28,6 +28,7 @@ import {
 import { currentPlan, currentUser, PLAN_NAMES } from "../session.js";
 import { emptyState, errorState, errorText, skeleton } from "../ui.js";
 import { statusChip } from "./outreachRecords.js";
+import { budgetGauge, budgetHeadline, budgetRows } from "./budgetSummary.js";
 
 // Line icons for the KPI cards (decorative; the label carries the meaning).
 const ICONS = {
@@ -388,8 +389,9 @@ function renderOpsCard(host) {
               el("span", { class: "dim" }, `${job.records_ingested ?? 0} saved · ${String(job.status || "").replace(/_/g, " ")}`))))
           : el("p", { class: "dim" }, "No discovery jobs yet.")),
         el("div", { class: "budget-panel" },
-          gauge(s.used || 0, s.daily_budget || 0, { label: `${s.used} of ${s.daily_budget} SerpAPI requests used today` }),
-          el("p", { class: "dim small" }, `${s.used ?? "—"} of ${s.daily_budget ?? "—"} search requests used today (UTC).`))));
+          gauge(budgetGauge(s).used, budgetGauge(s).max, { label: budgetGauge(s).label }),
+          el("p", { class: s.blocked_by ? "danger-text small" : "dim small" }, budgetHeadline(s)),
+          el("dl", { class: "kv" }, budgetRows(s).map(([k, v]) => [el("dt", {}, k), el("dd", {}, v)]).flat()))));
   }).catch((error) => {
     card.replaceChildren(
       cardHead("Discovery operations", el("a", { class: "linkish", href: "#/admin" }, "Admin Chamber →")),

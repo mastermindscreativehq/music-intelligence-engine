@@ -75,6 +75,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from backend.contracts import (
@@ -198,6 +199,8 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
     if link_fetcher is None:
         link_fetcher = submission_service.default_link_fetcher()
     from discovery.async_discovery import DiscoveryJobScheduler
+    from discovery.serpapi_budget import note_active_key
+    note_active_key(storage)
     scheduler = DiscoveryJobScheduler(storage, fetcher=discover_fetcher)
     app = FastAPI(title="Music Intelligence Engine API",
                   version="0.8",
@@ -227,6 +230,15 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
 
     async def _json_request(request: Request) -> dict:
         payload = await request.json()
+        if not isinstance(payload, dict):
+            raise ValueError("body must be a JSON object")
+        return payload
+
+    async def _optional_json(request: Request) -> dict:
+        raw = await request.body()
+        if not raw:
+            return {}
+        payload = json.loads(raw.decode("utf-8"))
         if not isinstance(payload, dict):
             raise ValueError("body must be a JSON object")
         return payload
@@ -1233,6 +1245,111 @@ def create_app(storage, *, track_store=None, link_fetcher=None,
         payload = await _json_request(request)
         return _json(202, success_body(admin_ops.launch_discovery(
             storage, actor, payload, scheduler.submit)))
+
+    # -- Radio Station Intelligence v2 (admin session; writes are audited) ---
+
+    @app.get("/api/v1/admin/serpapi/usage")
+    def admin_serpapi_usage(request: Request):
+        _require_admin(request)
+        return success_body(admin_ops.serpapi_usage(
+            storage, dict(request.query_params)))
+
+    @app.get("/api/v1/admin/stations/queue")
+    def admin_station_queue(request: Request):
+        _require_admin(request)
+        return success_body(admin_ops.station_queue(
+            storage, dict(request.query_params)))
+
+    @app.get("/api/v1/admin/stations/{key}/assessment")
+    def admin_station_assessment(key: str, request: Request):
+        _require_admin(request)
+        return success_body(admin_ops.station_assessment(storage, key))
+
+    @app.post("/api/v1/admin/stations/{key}/reassess")
+    async def admin_station_reassess(key: str, request: Request):
+        actor = _require_admin(request)
+        payload = await _optional_json(request)
+        return success_body(admin_ops.station_reassess(
+            storage, actor, key, payload))
+
+    @app.post("/api/v1/admin/stations/{key}/reject")
+    async def admin_station_reject(key: str, request: Request):
+        actor = _require_admin(request)
+        payload = await _optional_json(request)
+        return success_body(admin_ops.station_reject(
+            storage, actor, key, payload))
+
+    @app.post("/api/v1/admin/stations/{key}/approve")
+    async def admin_station_approve(key: str, request: Request):
+        actor = _require_admin(request)
+        payload = await _optional_json(request)
+        return success_body(admin_ops.station_approve(
+            storage, actor, key, payload))
+
+    # Scheduled radio rotation (n8n). Automation token only, like
+    # /discovery/jobs; each planned cell goes through the SAME scheduler and
+    # radio budget allocation. Never reachable by a free user.
+    @app.post("/api/v1/discovery/radio/rotation")
+    async def radio_rotation(request: Request):
+        if not _check_automation_auth(request):
+            return _json(401, error_body("unauthorized",
+                                         _AUTOMATION_401_MESSAGE))
+        user = _get_current_user(request)
+        if user is not None and not user.get("is_admin"):
+            return _json(403, error_body("forbidden", "admin access required"))
+        raw = await request.body()
+        payload = json.loads(raw.decode("utf-8")) if raw else {}
+        if not isinstance(payload, dict):
+            return _json(400, error_body("bad_request",
+                                         "body must be a JSON object"))
+        max_jobs = payload.get("max_jobs")
+        if max_jobs is not None and (not isinstance(max_jobs, int)
+                                     or isinstance(max_jobs, bool)
+                                     or max_jobs < 1):
+            return _json(400, error_body("bad_request",
+                                         "max_jobs must be a positive integer"))
+        from discovery.radio.rotation import submit_rotation
+        from discovery.spend import SpendCapExceeded
+        try:
+            result = submit_rotation(storage, scheduler.submit,
+                                     max_jobs=max_jobs)
+        except SpendCapExceeded as exc:
+            return _json(429, error_body("spend_cap_reached", str(exc)))
+        status = 202 if result["submitted"] else 429
+        if not result["submitted"]:
+            return _json(status, error_body(
+                "spend_cap_reached",
+                result.get("refused") or "no rotation job could be queued"))
+        return _json(status, success_body(result))
+
+    # SerpAPI key rotation: admin session only, audited, never automatic.
+    @app.get("/api/v1/admin/serpapi/key-cutovers")
+    def admin_list_key_cutovers(request: Request):
+        _require_admin(request)
+        return success_body(admin_ops.key_cutovers(storage))
+
+    @app.post("/api/v1/admin/serpapi/key-cutovers")
+    async def admin_record_key_cutover(request: Request):
+        actor = _require_admin(request)
+        payload = await _optional_json(request)
+        # Threadpool: this one makes a (free) Account API request.
+        return success_body(await run_in_threadpool(
+            admin_ops.record_key_cutover, storage, actor, payload))
+
+    # Stale reservation settlement: admin session only, audited, never
+    # automatic. The administrator supplies the verified actual count.
+    @app.get("/api/v1/admin/discovery/reservations")
+    def admin_list_reservations(request: Request):
+        _require_admin(request)
+        return success_body(admin_ops.reservations(
+            storage, dict(request.query_params)))
+
+    @app.post("/api/v1/admin/discovery/reservations/{run_id}/settle")
+    async def admin_settle_reservation(run_id: str, request: Request):
+        actor = _require_admin(request)
+        payload = await _optional_json(request)
+        return success_body(admin_ops.settle_reservation(
+            storage, actor, run_id, payload))
 
     @app.get("/api/v1/admin/discovery/jobs")
     def admin_list_discovery_jobs(request: Request):

@@ -93,6 +93,48 @@ class IntelligenceRepository(Protocol):
         """One stored automation discovery job run (or None)."""
         ...
 
+    def list_discovery_jobs_for_budget(self, *, started_since: str,
+                                       completed_since: str,
+                                       limit: int) -> list[dict]:
+        """Ledger rows the SerpAPI budget needs: started since the scan date,
+        every unfinished reservation, and rows finished since the window
+        day (shared SQL in :class:`database.vault_store.VaultStoreMixin`)."""
+        ...
+
+    def list_unsettled_discovery_reservations(self, limit: int = 200
+                                              ) -> list[dict]:
+        """Unfinished reservations, oldest first."""
+        ...
+
+    def settle_discovery_reservation(self, run_id: str, *,
+                                     actual_requests: int, reason: str,
+                                     actor: dict,
+                                     settled_at: str | None = None) -> dict:
+        """Admin-only settlement with a verified count (append-only trail)."""
+        ...
+
+    def note_serpapi_key_first_seen(self, key_fingerprint: str, *,
+                                    seen_at=None) -> None:
+        """Remember when a backend first ran with this key (first call wins)."""
+        ...
+
+    def serpapi_key_first_seen(self, key_fingerprint: str) -> str | None: ...
+
+    def list_serpapi_key_cutovers(self, limit: int = 50) -> list[dict]:
+        """Recorded SerpAPI key rotations, newest first (append-only)."""
+        ...
+
+    def latest_serpapi_key_cutover(self) -> dict | None: ...
+
+    def record_serpapi_key_cutover(self, *, cutover_at, key_fingerprint: str,
+                                   searches_left: int,
+                                   plan_allowance: int | None,
+                                   renewal_date: str | None, checked_at: str,
+                                   reason: str, actor: dict,
+                                   late_reason: str | None = None) -> dict:
+        """Admin-only record of one key rotation; never holds the key."""
+        ...
+
     # -- Phase 8: submission assets + link accessibility ----------------------
 
     def save_track(self, track: dict) -> dict:

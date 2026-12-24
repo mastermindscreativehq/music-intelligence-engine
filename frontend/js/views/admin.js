@@ -10,6 +10,9 @@
  *   Vault         search records, inspect one (read-only detail dialog), select
  *                 them, and move them between tiers or assign them, with
  *                 confirmation and the Starter-pool cap
+ *   Station review  evidence-assessment queues (needs review, stale,
+ *                 released-but-ineligible, exceptional releases) and the
+ *                 SerpAPI usage panel; review opens the record inspector
  *   Users         search users and change plans and admin roles
  *   Requests      review, approve, decline, annotate and fulfil requests
  *   Audit log     who did what, with before/after state */
@@ -26,10 +29,16 @@ import {
 import { REQUEST_CATEGORIES, requestCategoryLabel } from "./categories.js";
 import { statusBadge } from "./requests.js";
 import { openRecordDetail } from "./adminRecordDetail.js";
+import { claimStatusChip } from "./status.js";
+import {
+  ageText, budgetGauge, budgetHeadline, budgetRows, reservationText, rollingWindowText,
+  validateSettlement,
+} from "./budgetSummary.js";
 
 const TABS = [
   ["discovery", "Discovery launcher"],
   ["vault", "Vault release manager"],
+  ["queue", "Station review"],
   ["users", "Users & plans"],
   ["requests", "Discovery requests"],
   ["audit", "Audit log"],
@@ -63,7 +72,7 @@ function fmtDate(value) {
 
 const JOB_TONES = {
   queued: "violet", running: "cyan", completed: "green",
-  completed_with_failures: "amber", not_configured: "slate", failed: "magenta",
+  completed_with_failures: "amber", not_configured: "slate", failed: "magenta", settled: "slate",
 };
 
 function jobStatusPill(status) {
@@ -93,16 +102,16 @@ function jobCard(job) {
 }
 
 function budgetPanel(s) {
-  const used = Number(s.used || 0);
-  const budget = Number(s.daily_budget || 0);
+  const g = budgetGauge(s);
   const stat = (value, label) => el("div", { class: "budget-stat" }, el("strong", {}, String(value ?? "—")), el("span", {}, label));
   return [
     el("div", { class: "card-head" }, el("h2", {}, "SerpAPI budget"), el("span", { class: "dim small" }, `${s.day} (UTC)`)),
     el("div", { class: "budget-panel" },
-      gauge(used, budget, { label: `${used} of ${budget} search requests used today` }),
+      gauge(g.used, g.max, { label: g.label }),
       el("div", { class: "budget-stats" },
-        stat(used, "Used"), stat(s.remaining, "Left"), stat(s.per_run_max, "Max / run")),
-      el("p", { class: "dim small" }, `${used} of ${budget} shared search requests used today. The budget resets at 00:00 UTC.`)),
+        stat(g.used, "Used today"), stat(s.remaining ?? 0, "Can start today"), stat(s.per_run_max, "Max / run")),
+      el("p", { class: s.blocked_by ? "danger-text small" : "dim small" }, budgetHeadline(s)),
+      el("dl", { class: "kv" }, budgetRows(s).map(([k, v]) => [el("dt", {}, k), el("dd", {}, v)]).flat())),
   ];
 }
 
@@ -113,6 +122,84 @@ function compact(payload) {
     out[k] = v;
   }
   return out;
+}
+
+/* -- Unsettled SerpAPI reservations ---------------------------------------- */
+
+// A reservation with no finish time (e.g. a job stranded by a restart) stays
+// counted in full in the rolling 168-hour budget until an administrator
+// settles it with a VERIFIED actual search count. Nothing here settles
+// anything automatically, and the count is never pre-filled.
+function reservationsCard(onSettled) {
+  const body = el("div", {}, skeleton({ kind: "rows", count: 2, label: "Loading reservations…" }));
+
+  function settleForm(r, minAge) {
+    const count = el("input", { name: "actual_requests", type: "number", min: "0", max: String(r.reserved_requests),
+      step: "1", placeholder: "verified count", autocomplete: "off" });
+    const reason = el("input", { name: "reason", placeholder: "How the count was verified (min 10 chars)", autocomplete: "off" });
+    const status = el("p", { class: "form-status", role: "status" });
+    const submit = el("button", { class: "primary", type: "submit" }, "Settle");
+    if (!r.settleable) {
+      submit.disabled = true;
+      status.textContent = `Can be settled after ${minAge}h (the job may still be running).`;
+    }
+    const form = el("form", { class: "filter-bar", onSubmit: async (event) => {
+      event.preventDefault();
+      const check = validateSettlement(r.reserved_requests, count.value, reason.value);
+      if (!check.ok) { status.textContent = check.error; return; }
+      const ok = await confirmDialog({ title: "Settle this reservation?",
+        body: `${r.run_id} reserved ${r.reserved_requests} searches. It will count ${check.payload.actual_requests} verified searches from now on (for the next 168 hours). This is permanent and recorded in the audit log under your name.`,
+        confirmLabel: "Settle" });
+      if (!ok) return;
+      submit.disabled = true;
+      status.textContent = "Settling…";
+      try {
+        await api.settleReservation(r.run_id, check.payload);
+        toast("Reservation settled.");
+        load();
+        if (onSettled) onSettled();
+      } catch (error) {
+        status.textContent = errorText(error);
+        toast(errorText(error), "error");
+        submit.disabled = false;
+      }
+    } },
+    field("Verified actual searches", count, `0–${r.reserved_requests}; check the SerpAPI dashboard search history`),
+    field("Reason", reason),
+    el("div", { class: "filter-actions" }, submit, status));
+    return form;
+  }
+
+  async function load() {
+    try {
+      const data = await api.discoveryReservations();
+      const rows = data.unsettled || [];
+      const settled = data.settlements || [];
+      body.replaceChildren(
+        rows.length
+          ? el("div", {},
+            el("p", { class: "danger-text" },
+              `${rows.length} unsettled reservation${rows.length === 1 ? "" : "s"} holding ${data.unsettled_requests} searches. They stay counted in the rolling 168-hour budget until settled.`),
+            el("div", { class: "job-list" }, rows.map((r) => el("article", { class: "job-card" },
+              el("p", {}, reservationText(r)),
+              el("p", { class: "dim" }, `Age ${ageText(r.age_hours)} · ${r.counted_in_budget ? "counted in the SerpAPI budget" : "not a SerpAPI run"}`),
+              settleForm(r, data.settle_min_age_hours)))))
+          : emptyState({ title: "No unsettled reservations.", body: "Every discovery job has finished." }),
+        settled.length
+          ? el("details", {}, el("summary", {}, `Recent settlements (${settled.length})`),
+            el("ul", {}, settled.map((s) => el("li", {},
+              `${s.settled_at} · ${s.run_id} · reserved ${s.reserved_requests} → verified ${s.actual_requests} · ${s.actor_email} · ${s.reason}`))))
+          : "");
+    } catch (error) {
+      body.replaceChildren(errorState(error, load));
+    }
+  }
+
+  load();
+  return el("section", { class: "card" },
+    el("div", { class: "card-head" }, el("h2", {}, "Unsettled reservations"),
+      el("button", { class: "subtle", type: "button", onClick: load }, "Refresh")),
+    body);
 }
 
 /* -- Discovery launcher --------------------------------------------------- */
@@ -194,7 +281,8 @@ function discoveryTab(host, preset = {}) {
         form),
       el("section", { class: "card" }, spend)),
     el("section", { class: "card" }, el("div", { class: "card-head" }, el("h2", {}, "Recent jobs"),
-      el("button", { class: "subtle", type: "button", onClick: refresh }, "Refresh")), jobs));
+      el("button", { class: "subtle", type: "button", onClick: refresh }, "Refresh")), jobs),
+    reservationsCard(() => refresh()));
   refresh();
 }
 
@@ -221,6 +309,122 @@ async function pickUser(title) {
     dialog.addEventListener("close", () => resolve(chosen));
     run();
   });
+}
+
+/* Release gate refusal: list the failing stations and offer an EXCEPTIONAL
+ * release that needs a written reason. The records are marked as exceptional
+ * releases and audited separately; their evidence statuses do not change. */
+function overrideDialog(error) {
+  return new Promise((resolve) => {
+    const failing = Array.isArray(error.details) ? error.details : [];
+    const input = el("textarea", { rows: "3", maxlength: "1000", "aria-label": "Override reason",
+      placeholder: "Why must these stations be released despite missing evidence? (10+ characters)" });
+    const confirm = el("button", { class: "danger", type: "button" }, "Release by exception");
+    const cancel = el("button", { class: "subtle", type: "button" }, "Cancel");
+    let settled = false;
+    const finish = (value) => { if (!settled) { settled = true; resolve(value); } close(); };
+    const { dialog, close } = modal("Release gate: evidence requirements not met",
+      el("p", {}, error.message),
+      failing.length ? el("ul", { class: "inspector-list small" }, failing.slice(0, 20).map((f) =>
+        el("li", {}, el("code", {}, f.record_id), ": ", (f.failed || []).join("; ")))) : null,
+      el("p", { class: "dim small" }, "An exceptional release is labelled as such, recorded in the audit log, and never marks evidence as verified."),
+      field("Reason", input),
+      el("div", { class: "button-row" }, cancel, confirm));
+    dialog.addEventListener("close", () => { if (!settled) { settled = true; resolve(null); } });
+    cancel.addEventListener("click", () => finish(null));
+    confirm.addEventListener("click", () => {
+      const reason = input.value.trim();
+      if (reason.length < 10) { input.setCustomValidity("At least 10 characters"); input.reportValidity(); return; }
+      finish(reason);
+    });
+  });
+}
+
+/* -- Station review queue (evidence assessment) --------------------------- */
+
+const QUEUE_STATES = [
+  ["needs_review", "Needs review"], ["incomplete", "Incomplete evidence"], ["stale", "Stale evidence"],
+  ["released_ineligible", "Released but ineligible"], ["exceptional", "Exceptional releases"],
+  ["unassessed", "Not yet assessed"], ["eligible", "Eligible"], ["rejected", "Rejected"], ["all", "All"],
+];
+
+function queueTab(host) {
+  stopPolling();
+  let state = { state: "needs_review", limit: 50, offset: 0 };
+  const list = el("div", {}, loadingState());
+  const usage = el("section", { class: "card" }, loadingState());
+  const stateSelect = select("state", QUEUE_STATES, state.state);
+  stateSelect.addEventListener("change", () => { state = { ...state, state: stateSelect.value, offset: 0 }; load(); });
+
+  async function loadUsage() {
+    try {
+      const data = await api.serpapiUsage();
+      const b = data.budget;
+      // The attempt summary (key kept as month_to_date) covers the current
+      // billing cycle and is per category; sum each outcome across categories.
+      const attempts = {};
+      for (const bucket of Object.values((data.attempts && data.attempts.month_to_date) || {})) {
+        for (const [k, v] of Object.entries(bucket)) attempts[k] = (attempts[k] || 0) + Number(v || 0);
+      }
+      const SOURCES = { env_cycle: "Configured cycle budget", account_api: "SerpAPI Account API", "env+account": "Configured budget and SerpAPI Account API (smaller wins)" };
+      const CYCLES = { account_renewal_date: "SerpAPI renewal date", env_cycle_day: "Configured cycle day", trailing_31_days: "Renewal date unknown: trailing 31 days" };
+      const cycleEnd = (bb) => (bb.cycle_end ? ` → renews ${bb.cycle_end}` : "");
+      usage.replaceChildren(
+        el("h2", {}, "SerpAPI usage (this billing cycle)"),
+        data.allowance_known && b
+          ? el("dl", { class: "kv" },
+            [["Allowance source", SOURCES[b.source] || b.source],
+              ["Billing cycle", `${b.cycle_start}${cycleEnd(b)} (${CYCLES[b.cycle_source] || b.cycle_source})`],
+              ["Used this cycle (MIE ledger)", `${b.used_cycle}${b.cycle_allowance != null ? ` / ${b.cycle_allowance}` : ""}`],
+              ["Rolling 168 hours", rollingWindowText({
+                used: b.used_rolling_168h, limit: b.weekly_allowance, remaining: b.weekly_room_now,
+                window_start: b.window_start, next_release_at: b.window_next_release_at,
+                frees_at: b.weekly_frees_at, unsettled_reservations: b.unsettled_reservations,
+                unsettled_requests: b.unsettled_requests, blocked_until_settled: b.blocked_until_settled })],
+              ["Today's pool", `${b.daily_total} (daily limit ${b.daily_cap}; limited by ${b.limiting_factor})`],
+              ["Allocation", `DJ ${b.allocation.dj} · Industry ${b.allocation.industry} · Radio ${b.allocation.radio}`],
+              ["Used today", `DJ ${b.used_today.dj} · Industry ${b.used_today.industry} · Radio ${b.used_today.radio}`],
+              ["Pooling", b.pooled ? "Unused shares are pooled (after release hour)" : `Shares are pooled from ${b.release_hour}:00 UTC`],
+              ["Live attempts / retries / cache hits", `${attempts.live_attempts ?? 0} / ${attempts.retry ?? 0} / ${attempts.cache_hit ?? 0}`],
+            ].map(([k, v]) => [el("dt", {}, k), el("dd", {}, v)]).flat())
+          : el("p", { class: "danger-text" }, `Allowance unknown: live searches are blocked. ${data.error || ""}`));
+    } catch (error) {
+      usage.replaceChildren(errorState(error, loadUsage));
+    }
+  }
+
+  async function load() {
+    list.replaceChildren(loadingState());
+    try {
+      const data = await api.stationQueue(compact(state));
+      const rows = data.items || [];
+      if (!rows.length) { list.replaceChildren(emptyState({ title: "Nothing in this queue." })); return; }
+      list.replaceChildren(
+        resultSummary({ total: data.total, offset: data.offset, count: rows.length, noun: "station" }),
+        el("div", { class: "table-wrap" }, el("table", { class: "results" },
+          el("thead", {}, el("tr", {}, ["Station", "Identity", "Score", "Tier", "Missing / stale", ""].map((h) => el("th", { scope: "col" }, h)))),
+          el("tbody", {}, rows.map((r) => el("tr", {},
+            el("td", {}, el("strong", {}, r.name || "(unnamed)"), el("div", { class: "dim small" }, el("code", {}, r.identity_key))),
+            el("td", {}, claimStatusChip(r.assessment_status || "NOT_ASSESSED"),
+              r.exceptional_release ? el("span", { class: "badge badge-accent" }, " exceptional") : null),
+            el("td", {}, r.score == null ? "—" : String(r.score)),
+            el("td", {}, tierBadge(r.visibility_tier)),
+            el("td", { class: "small dim" }, [...(r.missing || []), ...(r.stale || []).map((s) => `stale: ${s}`)].join(", ") || "—"),
+            el("td", {}, el("button", { class: "subtle", type: "button",
+              onClick: () => openRecordDetail("stations", { record_id: r.identity_key, name: r.name, visibility_tier: r.visibility_tier }) }, "Review"))))))),
+        pagination({ total: data.total, limit: data.limit, offset: data.offset,
+          onPage: (offset) => { state.offset = offset; load(); } }));
+    } catch (error) {
+      list.replaceChildren(errorState(error, load));
+    }
+  }
+
+  host.replaceChildren(usage, el("section", { class: "card" },
+    el("h2", {}, "Station review queue"),
+    el("p", { class: "dim" }, "Stations grouped by their evidence assessment. Approving records a reviewer note only; VERIFIED comes from evidence alone."),
+    el("div", { class: "filter-bar" }, field("Queue", stateSelect)), list));
+  loadUsage();
+  load();
 }
 
 function vaultTab(host) {
@@ -252,9 +456,17 @@ function vaultTab(host) {
     if (!ok) return;
     const body = { category: state.category, target_ids: ids, ...payload };
     try {
-      await api.releaseVault(body);
+      const result = await api.releaseVault(body);
+      const gate = result && result.release_gate;
+      if (gate && !gate.enforced && (gate.ineligible || []).length) {
+        toast(`Shadow mode: ${gate.ineligible.length} released station(s) do not yet meet the ${TIER_LABELS[gate.tier]} evidence rules.`, "error");
+      }
     } catch (error) {
-      if (error instanceof ApiError && error.code === "starter_cap_exceeded") {
+      if (error instanceof ApiError && error.code === "release_gate_failed") {
+        const reason = await overrideDialog(error);
+        if (!reason) return;
+        try { await api.releaseVault({ ...body, override_reason: reason }); } catch (e) { toast(errorText(e), "error"); return; }
+      } else if (error instanceof ApiError && error.code === "starter_cap_exceeded") {
         const force = await confirmDialog({ title: "Starter pool cap", body: `${error.message}. Release anyway?`,
           confirmLabel: "Release anyway", danger: true });
         if (!force) return;
@@ -602,6 +814,7 @@ export function renderAdminView(root) {
     }
     if (tab === "discovery") discoveryTab(panel, preset);
     else if (tab === "vault") vaultTab(panel);
+    else if (tab === "queue") queueTab(panel);
     else if (tab === "users") usersTab(panel);
     else if (tab === "requests") requestsTab(panel, (p) => show("discovery", p));
     else auditTab(panel);

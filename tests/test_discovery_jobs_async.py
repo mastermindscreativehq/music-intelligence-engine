@@ -37,6 +37,10 @@ from discovery.djs.serpapi_provider import SERPAPI_API_KEY_ENV
 from tests.test_station_research import _Web as _StationWeb
 from tests.test_station_research import _station_pages
 
+# clear=True below wipes the harness SerpAPI budget; the allowance fails
+# closed without one, so each environment states it explicitly.
+from tests._db_safety import TEST_BUDGET_DEFAULTS
+
 _KEY = "TEST-STATION-KEY"
 _TOKEN = "MIE-TEST-TOKEN"
 _AUTH = {"Authorization": f"Bearer {_TOKEN}"}
@@ -85,7 +89,7 @@ class AsyncDiscoveryContractTests(unittest.TestCase):
         self.repo = PersistenceService(os.path.join(self._tmp.name, "mie.db"))
         self._env = mock.patch.dict(
             os.environ,
-            {SERPAPI_API_KEY_ENV: _KEY, "MIE_AUTOMATION_TOKEN": _TOKEN},
+            {SERPAPI_API_KEY_ENV: _KEY, "MIE_AUTOMATION_TOKEN": _TOKEN, **TEST_BUDGET_DEFAULTS},
             clear=True)
         self._env.start()
 
@@ -181,7 +185,8 @@ class AsyncDiscoveryContractTests(unittest.TestCase):
         # (the request is authenticated); only the PROVIDER is unconfigured.
         self._env.stop()
         self._env = mock.patch.dict(
-            os.environ, {"MIE_AUTOMATION_TOKEN": _TOKEN}, clear=True)
+            os.environ, {"MIE_AUTOMATION_TOKEN": _TOKEN, **TEST_BUDGET_DEFAULTS},
+            clear=True)
         self._env.start()
         scheduler = DiscoveryJobScheduler(
             self.repo, fetcher=_StationWeb(pages=_station_pages()))

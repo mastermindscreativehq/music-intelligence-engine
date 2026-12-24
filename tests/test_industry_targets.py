@@ -33,6 +33,7 @@ class IndustryTargetPipelineTests(unittest.TestCase):
     def test_daily_budget_reads_environment_at_runtime(self):
         repo = mock.Mock()
         repo.list_discovery_jobs.return_value = []
+        repo.list_discovery_jobs_for_budget.return_value = []
         with mock.patch.dict(os.environ,
                              {"MIE_SERPAPI_DAILY_REQUEST_BUDGET": "2"}):
             self.assertEqual(reserve_budget(repo), 2)

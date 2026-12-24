@@ -11,8 +11,10 @@
  * Each of those gates on auth.entitlements.can_view on the server: an admin's
  * scope is unrestricted, so unreleased (vault-only) and assigned records open
  * here, while any other caller gets 404 for a record outside their pool. This
- * view adds no access of its own and changes nothing: there are no release,
- * assign, delete or outreach actions in it.
+ * view adds no access of its own. It has no release, assign, delete or
+ * outreach actions; for stations it embeds the evidence assessment panel
+ * (adminAssessment.js), whose reassess / approve / reject actions call
+ * admin-only, audited endpoints and never change evidence statuses by hand.
  *
  * Closing the dialog leaves the vault list exactly as it was (same filters,
  * page and selection), because the list is never re-rendered by it. */
@@ -21,6 +23,7 @@ import { api, ApiError } from "../api.js";
 import { chips, el, fmtPct } from "../dom.js";
 import { djHref, stationHref, targetHref } from "../router.js";
 import { emptyState, errorState, loadingState, modal } from "../ui.js";
+import { assessmentSection } from "./adminAssessment.js";
 import { stationLocation } from "./stationLocation.js";
 import { djStatusChip, stationResearchChip, submissionStatusChip } from "./status.js";
 
@@ -174,6 +177,7 @@ function stationSections(intel, verification, row) {
         : null],
     ]),
     vaultSection(s, row),
+    assessmentSection(s.identity_key || row.record_id),
     section("Contact information", [
       ["Emails", emails.length ? el("ul", { class: "inspector-list" }, emails.map((f) =>
         el("li", {}, mailto(factValue(f)), sourceNote(f.source_url)))) : null],
