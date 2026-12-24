@@ -1,8 +1,10 @@
 # Radio Station Intelligence release checklist (`feat/radio-intelligence`)
 
-**Prepared, NOT executed.** Nothing in this file has been run against
-production. Follow the steps in order; do not start a step until the one
-before it is complete. Each blank (`______`) is filled in by the operator.
+**Prepared; the release itself is NOT executed.** Its backend, migrations and
+frontend are not in production. Two production changes were made ahead of it: the
+old station workflow was unpublished (23 December 2026), and the SerpAPI key and
+the daily limit changed (see "Production state before the release"). Follow the
+steps in order; do not start a step until the one before it is complete. Each blank (`______`) is filled in by the operator.
 
 Scope: migrations 0022 (radio intelligence), 0023 (reservation settlements)
 and 0024 (SerpAPI key cutovers), the rolling 168-hour SerpAPI budget,
@@ -19,6 +21,27 @@ the 06:00 UTC station run no longer takes place. It stays off until the
 replacement is ready in step 10. The DJ workflow is still published and runs as
 before.
 
+## Production state before the release
+
+The production state changed unexpectedly on 23 December 2026. All times are UTC.
+
+| When | What happened |
+| --- | --- |
+| 2026-12-23 17:21:52 | **The new SerpAPI key became live** (fingerprint `8b7d2591031e`). A staged Railway change was applied, and Railway built `4915ee5`, not its pinned commit `442fa36`. The daily limit was still `50`. |
+| 2026-12-24 05:00 | The scheduled DJ run used **8 searches** with the new key. |
+| 2026-12-24 07:25:07 | **Containment deployment.** `MIE_SERPAPI_DAILY_REQUEST_BUDGET` was changed from `50` to `8` and saved with Railway's skip-deploys option. The existing backend was then redeployed by its exact full SHA. |
+
+The backend now in production, which is also the rollback target:
+
+- Commit: `4915ee568b71d5e9800e3362b834b61ff601f2ea`
+- Deployment ID: `697584f0-9f46-45cd-84e1-ec3e92b3a882`
+- Verified on 24 December 2026: status SUCCESS, one healthy replica, HTTP 200,
+  database schema 21, daily budget 8, key fingerprint unchanged, and no other
+  environment variable changed.
+
+The backend code of `4915ee5` and `442fa36` is identical: they differ only in
+`frontend/` files and one test.
+
 ## Order at a glance
 
 | Step | Action | Changes production? |
@@ -26,9 +49,9 @@ before.
 | 1 | Stranded-job inventory, first run | No (read-only) |
 | 2 | Fresh database backup, restore-tested | No |
 | 3 | Verify Railway, Vercel and n8n settings; confirm the old station workflow is exported and inactive; confirm SerpAPI's terms | No |
-| 4 | Verify the new SerpAPI key, still staged | No |
-| 5 | Verify the release commit, push the feature branch, CI green | No (confirm in step 3) |
-| 6 | Stranded-job inventory, second run, then immediately deploy the exact commit, the new key, the budget settings and the category shares **together** | **Yes: backend, migrations, key and settings** |
+| 4 | Verify the new SerpAPI key, live since 23 December 2026 | No |
+| 5 | Verify the release commit (commit 5), push the feature branch, CI green on that exact commit | No (confirm in step 3) |
+| 6 | Stranded-job inventory, second run, then save the remaining settings with deploys skipped and immediately deploy the exact full SHA of commit 5 | **Yes: backend, migrations and settings** |
 | 7 | Verify the backend through the API, then record the key cutover (7a) | **Yes: one permanent record (7a)** |
 | 8 | Merge to `main`, verify Vercel | **Yes: frontend** |
 | 9 | Settle eligible stranded reservations | **Yes: permanent records** |
@@ -39,10 +62,13 @@ Rules for the whole release:
 
 - **Everything before step 1 and in steps 1 to 5 is a prerequisite.** Do not
   deploy (step 6) while any of those boxes is empty.
-- **The new SerpAPI key, the five budget settings, the three category-share
-  settings and the new backend go live in ONE deployment (step 6).** Never apply
-  the key on its own: the old backend still allows 50 searches a day and could use
-  up the new key in about five days.
+- **The remaining four budget settings, the three category-share settings and the
+  new backend go live in ONE deployment (step 6).** The new SerpAPI key and the
+  daily limit of 8 are already live; do not change either.
+- **Railway: save every variable with deploys skipped, then deploy the exact full
+  commit SHA.** Never rely on Railway's pinned commit or branch, and never use the
+  generic Deploy button: on 23 December 2026 it built a different commit from the
+  pinned one. Verify the running SHA after every deployment.
 - **Before any rollback to the old backend, the live value of
   `MIE_SERPAPI_DAILY_REQUEST_BUDGET` must be `8`.** See Rollback.
 - **Do not merge to `main` before step 7 has passed.** The new admin screens
@@ -65,7 +91,8 @@ Rules for the whole release:
 
 ### Accept the limited rollback evidence
 
-A rollback puts the old backend (`442fa36`) on a database at schema version 24.
+A rollback puts the old backend (`4915ee5`) on a database at schema version 24.
+The test below used `442fa36`, whose backend code is identical.
 **Only two things were tested in that combination, on a disposable database:
 the old storage code starts, and it reads jobs.** (Reading settled jobs was
 tested at version 23; 0024 does not change the jobs table.) Sign-in, station and
@@ -277,9 +304,9 @@ production owner can authorize it. See "Database restoration" below.
 
 ## 3. Verify production settings
 
-Look only. **Apply no Railway change in this step.** The new SerpAPI key has
-been staged in Railway since 20 December 2026, and applying any other change may
-make it live too. Corrections are staged and go live together in step 6.
+Look only. **Make no Railway change in this step.** The new SerpAPI key and the
+daily limit of 8 are already live. The remaining settings are saved in step 6, with
+deploys skipped.
 
 ### SerpAPI terms (prerequisite)
 
@@ -289,17 +316,19 @@ if the two keys belong to separate accounts.
 
 - [ ] The production owner has confirmed that this use is allowed. Evidence (link
       to the term, or SerpAPI's reply): ______  Name and date: ______
-- [ ] If it is not confirmed, stop. Do not deploy the new key.
+- [ ] If it is not confirmed, stop: do not deploy the release. The key is already
+      live and the DJ workflow uses it every day, so the production owner must also
+      decide at once whether it may stay in use. Decision: ______
 
 ### Railway variables
 
-Found on 23 December 2026: daily `50`; weekly, monthly, cycle day and reserve not
-set. All five must be staged for step 6, together with the three category-share
-variables, which are new in this release.
+State on 24 December 2026: daily `8`, live; weekly, monthly, cycle day and reserve
+not set. Those four are saved in step 6, together with the three category-share
+variables, which are new in this release: **seven variables in total**.
 
 | Variable | Required value | Note |
 | --- | --- | --- |
-| `MIE_SERPAPI_DAILY_REQUEST_BUDGET` | `8` | Was `50`; never use that value again |
+| `MIE_SERPAPI_DAILY_REQUEST_BUDGET` | `8` | **Already live** since 24 December 2026. Was `50`; never use that value again |
 | `MIE_SERPAPI_WEEKLY_REQUEST_BUDGET` | `56` | Any rolling 168 hours |
 | `MIE_SERPAPI_MONTHLY_REQUEST_BUDGET` | `250` | Per billing cycle; no code default |
 | `MIE_SERPAPI_BILLING_CYCLE_DAY` | `16` | No code default |
@@ -312,8 +341,9 @@ variables, which are new in this release.
 | `MIE_AUTOMATION_TOKEN` | unchanged | Must equal the n8n value |
 | `MIE_ADMIN_EMAILS` | set | Settlement and every admin route need an admin |
 
-- [ ] The five budget values and the three category shares are ready to be staged
-      with the release, and nothing has been applied yet.
+- [ ] The live daily limit is still `8`.
+- [ ] The other four budget values and the three category shares are ready for step
+      6, and none of them has been saved in Railway yet.
 - [ ] `MIE_SERPAPI_POOL_RELEASE_HOUR` is not present.
 - [ ] `MIE_ADMIN_EMAILS` and `MIE_AUTOMATION_TOKEN` confirmed.
 - [ ] `MIE_RADIO_ASSESSMENT_ENFORCE` is not present.
@@ -337,9 +367,8 @@ Checked in the release code and on a simulated ledger on 23 December 2026
   single run can take all of it.
 - **The 168-hour limit of 56 and the billing-cycle limit of 250 stay shared.**
   They have no category shares. When either is used up, every category stops.
-- The old backend ignores the category shares. With a daily limit of 8, its DJ run
-  alone could use the whole day. This is one more reason to apply the code and the
-  settings together.
+- The old backend ignores the category shares. With the daily limit of 8 now live,
+  its DJ run alone can use the whole day until step 6.
 
 ### n8n and the existing station workflow
 
@@ -364,14 +393,22 @@ Checked in the release code and on a simulated ledger on 23 December 2026
 
 ### Railway deployment behavior
 
-Read from Railway on 23 December 2026: branch `main`, pinned to `442fa36`, no
-deploy triggers, one replica, deployment
-`5a7ce930-7a0f-434e-9401-cda6c6651a12`. Confirm that this is still true:
+Read from Railway on 24 December 2026: branch `main`, no staged changes, one
+replica, running deployment `697584f0-9f46-45cd-84e1-ec3e92b3a882` on commit
+`4915ee568b71d5e9800e3362b834b61ff601f2ea`.
 
-- [ ] Settings → Source: connected branch ______, pinned commit ______,
-      automatic deployment on or off ______
-- [ ] Previous backend release, for rollback: commit ______ (expected
-      `442fa36`), deployment ID ______
+**The source setting still shows the pinned commit `442fa36`. That is not the commit
+that is running, and it cannot be relied on to decide what is deployed next.** On 23 December
+2026, applying a staged variable change built `4915ee5`, then the newest commit on
+`main`. No explanation was found in Railway's documentation.
+Confirm:
+
+- [ ] Settings → Source: connected branch ______, pinned commit ______ (for the
+      record only), automatic deployment on or off ______
+- [ ] There are no staged changes. If there are, stop and find out what they are.
+- [ ] Previous backend release, for rollback: commit
+      `4915ee568b71d5e9800e3362b834b61ff601f2ea`, deployment ID
+      `697584f0-9f46-45cd-84e1-ec3e92b3a882`. It is still the running deployment.
 - [ ] Replica count is 1 (the migration runner takes no lock across
       processes).
 - [ ] Pushing `feat/radio-intelligence` (step 5) will not deploy the backend by
@@ -398,9 +435,9 @@ Production Deployment tile. Confirm in the dashboard:
 
 ## 4. Verify the new SerpAPI key (never print or record any part of it)
 
-The new key is held in the local `.env` (never committed) and is **staged, not
-live**, in Railway. Until step 6 the live key is still the old one, so a direct
-comparison with the live value is expected to differ now.
+The new key is held in the local `.env` (never committed) and has been **live in
+Railway since 2026-12-23 17:21:52 UTC**. The key in the local `.env` and the live key
+must have the same fingerprint.
 
 A key is identified by its fingerprint: the first 12 characters of its SHA-256.
 The fingerprint cannot be turned back into the key.
@@ -410,10 +447,10 @@ The fingerprint cannot be turned back into the key.
       ```
       python -I -c "import hashlib;q=chr(34)+chr(39);k=[l.split('=',1)[1].strip().strip(q) for l in open('.env',encoding='utf-8') if l.startswith('SERPAPI_API_KEY=')][-1];print(hashlib.sha256(k.encode()).hexdigest()[:12])"
       ```
-      Result: ______ (on 23 December 2026: `8b7d2591031e`, which also matched
-      the staged Railway value)
-- [ ] The staged Railway change is still the one from 20 December 2026. If it was
-      changed or discarded since, stop and verify the key again.
+      Result: ______ (expected `8b7d2591031e`)
+- [ ] The live Railway value of `SERPAPI_API_KEY` has the same fingerprint, compared
+      without printing the key (on 24 December 2026: `8b7d2591031e`). If it differs,
+      stop and find out who changed it.
 
 This check makes no SerpAPI request.
 
@@ -423,29 +460,31 @@ This check makes no SerpAPI request.
 
 Release commit:
 
-The release is four commits on `feat/radio-intelligence`, in this order. All four
-already exist; do not create another one. The first three are final and pushed: do
-not amend, squash or rebase them.
+The release is five commits on `feat/radio-intelligence`, in this order. The first
+four are final and pushed: do not amend, squash or rebase them. Do not add a sixth.
 
 | # | Commit | Contents |
 |---|---|---|
 | 1 | `790dfd75f1f4e12c0a423b3530d7d77f39627b65` | Radio intelligence, budget limits, reservation settlement (59 files) |
 | 2 | `0ce3ec04a1603f25cb89cd44175da3eb456f0fa7` | SerpAPI key cutover, migration 0024 (13 files) |
 | 3 | `64400caac995c9fba2c48a890995d93ca61f68eb` | CI database fix and an earlier version of this checklist (2 files) |
-| 4 | The commit that contains this version of the checklist | Final release checklist (1 file) |
+| 4 | `730e480208b6315181ca241c5179ac5d2b480576` | Earlier version of this checklist (1 file) |
+| 5 | The commit that contains this version of the checklist | Production-state corrections to this checklist (1 file) |
 
-**Commit 4 is the release commit: the one to deploy.** A commit cannot contain its
+**Commit 5 is the production release commit: the only one to deploy.** A commit cannot contain its
 own SHA, so read the full SHA from Git and record it below. Once it is pushed, do
 not amend it either: any change gives it a new SHA and needs a new CI run.
 
 Commit 2 was pushed on 23 December 2026 and **failed CI**: the test database role
-could not create databases. Commit 3 fixed that and passed CI. Commits 3 and 4
-change no application code. Deploy commit 4 only, never commit 2.
+could not create databases. Commit 3 fixed that and passed CI, and so did commit 4.
+Commits 3, 4 and 5 change no application code. Commit 4's checklist is out of date:
+it describes the key as staged and would record the wrong cutover time. Deploy
+commit 5 only.
 
-- [ ] `git log --oneline origin/main..HEAD` lists exactly these four commits, and
-      the newest is `docs: finalize radio intelligence production release
-      checklist`.
-- [ ] `git rev-parse HEAD^` prints the full SHA of commit 3.
+- [ ] `git log --oneline origin/main..HEAD` lists exactly these five commits, and
+      the newest is commit 5.
+- [ ] `git rev-parse HEAD^` prints the full SHA of commit 4:
+      `730e480208b6315181ca241c5179ac5d2b480576`.
 - [ ] `git diff --name-only HEAD^ HEAD` lists only
       `docs/deploy/RADIO_INTELLIGENCE_RELEASE_CHECKLIST.md`: no `.env`,
       `docs/audit/` or `requalify-*.json`.
@@ -453,7 +492,7 @@ change no application code. Deploy commit 4 only, never commit 2.
       here. Do not commit the filled-in copy before step 11 is complete: that would
       change the release commit. If anything ever has to be added, add it **by
       name**. Do not use `git add -A` or `git add .`.
-- [ ] Release commit, full SHA of commit 4 from `git rev-parse HEAD`: ______
+- [ ] Release commit, full SHA of commit 5 from `git rev-parse HEAD`: ______
 - [ ] `git ls-tree --name-only HEAD database/migrations/postgres/` lists 0021,
       0022, 0023 and 0024.
 - [ ] The full test suite and the live PostgreSQL 17 tests passed for this
@@ -476,8 +515,8 @@ Push and CI:
 
 - [ ] Push only `feat/radio-intelligence`. Never use `git push --all`: a local
       backup branch contains a private document.
-- [ ] CI is green on commit 4 itself, not only on commit 3, with **four** expected
-      skips:
+- [ ] GitHub CI passed on the **exact full SHA of commit 5**. A pass on commit 3 or 4
+      does not count. There are **four** expected skips:
       - `tests/test_station_exclusion.py`, two tests: the private audited report
         is not in Git. (They run on a computer that has the report.)
       - `tests/test_phase6_database_api.py`, one test: it needs the PostgreSQL
@@ -491,7 +530,7 @@ Push and CI:
       Any other skip must be explained before continuing. Skipped live
       PostgreSQL tests mean CI did not test the database.
 - [ ] Verified release commit: the full SHA that CI passed on equals the full SHA of
-      commit 4 recorded above, and
+      commit 5 recorded above, and
       `git ls-remote origin refs/heads/feat/radio-intelligence` prints the same
       SHA: ______
 - [ ] If Vercel builds a preview of the branch, do not use or promote it. By
@@ -516,35 +555,55 @@ The deployment restarts the backend, and a restart can strand running jobs.
       between 04:30 and 07:00 UTC.
 - [ ] Settle nothing yet.
 
-### Deploy immediately afterwards: code, key and settings together
+### Deploy immediately afterwards: save the settings, then deploy the exact SHA
 
-These must go live in **one** Railway deployment:
+The new `SERPAPI_API_KEY` and the daily limit of `8` are already live. Do not change
+them. If the deployment is delayed or a job may have started since, run the
+inventory again first.
 
-1. the backend at the exact commit from step 5 (commit 4, by its full SHA);
-2. the new `SERPAPI_API_KEY` (already staged);
-3. the five budget variables from step 3: `8`, `56`, `250`, `16` and `5`;
-4. the three category-share variables from step 3: DJ `3`, industry `2` and
-   radio `3`.
+**1. Before saving anything**
 
-- [ ] All four are staged, and Railway's list of staged changes shows exactly the
-      source commit, `SERPAPI_API_KEY`, the five budget variables and the three
-      category-share variables, nothing else. If they cannot be applied in one
-      deployment, stop.
 - [ ] The step 3 prerequisites are complete: old station workflow exported and
       inactive, and SerpAPI's terms confirmed.
-If the deployment is delayed or a job may have started since, run the inventory
-again first.
+- [ ] Railway shows no staged changes, and the running deployment is still the one
+      recorded in step 3.
 
-- [ ] Deploy the Railway backend from the exact commit recorded in step 5, not
-      from a branch name that can move.
-- [ ] The commit shown by Railway equals that full SHA. New deployment
-      ID: ______
+**2. Save the settings with deploys skipped**
+
+- [ ] Save exactly these seven variables with Railway's **skip-deploys** option:
+      `MIE_SERPAPI_WEEKLY_REQUEST_BUDGET` = `56`,
+      `MIE_SERPAPI_MONTHLY_REQUEST_BUDGET` = `250`,
+      `MIE_SERPAPI_BILLING_CYCLE_DAY` = `16`, `MIE_SERPAPI_RESERVE` = `5`,
+      `MIE_SERPAPI_SHARE_DJ` = `3`, `MIE_SERPAPI_SHARE_INDUSTRY` = `2`,
+      `MIE_SERPAPI_SHARE_RADIO` = `3`.
+- [ ] No deployment started, there are still no staged changes, and no other
+      variable changed. If a deployment did start, stop and check which commit it
+      is running before doing anything else.
+
+**3. Deploy the exact full SHA**
+
+- [ ] Deploy with Railway's redeploy action for a specific commit, giving the
+      **full 40-character SHA** of commit 5 recorded in step 5. This is the method
+      used on 24 December 2026. It builds that commit with the saved settings and
+      does not change the pin.
+- [ ] **Not used:** the generic Deploy button, "Deploy Latest Commit", a branch
+      name, a short SHA, the pinned commit, a restart, or a plain redeploy of the
+      previous deployment. If the exact SHA cannot be deployed, stop.
+
+**4. Verify what is running**
+
+- [ ] The new deployment is SUCCESS and is the active one, with one healthy replica.
+      New deployment ID: ______
+- [ ] **The commit SHA in that deployment's record equals the full SHA of commit 5.**
+      Read it from the deployment, not from the source setting, which may still show
+      `442fa36`. Running SHA: ______
+      If it differs, stop: do not continue to step 7.
 - [ ] The startup log shows `APPLYING` then `SUCCESS` for
       `0022_radio_intelligence.sql`,
       `0023_discovery_reservation_settlements.sql` and
       `0024_serpapi_key_cutovers.sql`.
-- [ ] The live values of all five budget variables are correct. From this point
-      `MIE_SERPAPI_DAILY_REQUEST_BUDGET` is `8`, as any rollback requires.
+- [ ] The live values of all five budget variables are correct (`8`, `56`, `250`,
+      `16`, `5`), and the key fingerprint is still `8b7d2591031e`.
 - [ ] The live values of the three category-share variables are correct (`3`, `2`,
       `3`), and `MIE_SERPAPI_POOL_RELEASE_HOUR` is still not present.
 
@@ -637,10 +696,15 @@ stays a separate limit.
 
 - **It is permanent, and each key can have only one.** It cannot be edited,
   repeated or used to reset usage again.
-- The time must be when the new key went live. The backend records when it first
-  ran with each key, and the snippet uses exactly that time. A later time would
-  leave some of the new key's searches uncounted: it is refused unless a separate
-  `late_reason` is given, which is stored and audited. Do not work around this.
+- **The cutover time is `2026-12-23T17:21:52Z`, when the new key really went live.**
+  Do not use `active_key_first_seen_at`: only the new backend records that value, so
+  it will show the step 6 deployment, which is later. Using it would discard every
+  search made with the new key before the release.
+- **The 8 searches used on 24 December 2026, and every later search up to step 6, stay
+  counted.** They finished after the cutover time. Do not reset, delete or settle
+  them away.
+- The backend accepts this time because it is earlier than the first-seen time. No
+  `late_reason` is needed; if one is asked for, the time is wrong: stop.
 - It makes one request to SerpAPI's free Account API and no search. If SerpAPI
   cannot confirm that searches are left, nothing is recorded.
 
@@ -663,13 +727,15 @@ stays a separate limit.
 - [ ] The fingerprint equals the one from step 4. If not, the new key is not live:
       stop.
 - [ ] `active_key_first_seen_at` is the time of the step 6 deployment: ______
-      If it is empty or later than the deployment, stop and find out why.
+      It is recorded for comparison only and is **not** the cutover time. If it is
+      empty, or earlier than 2026-12-23 17:21:52 UTC, stop and find out why.
 - [ ] Recorded cutovers: 0.
-- [ ] Record it. Replace both `FILL IN` values first; never put a key in the
-      reason:
+- [ ] Record it. Replace the `FILL IN` value first; never put a key in the
+      reason. Do not change the time or the fingerprint:
       ```js
       (async () => {
-        const expected = "FILL IN: fingerprint from step 4";
+        const expected = "8b7d2591031e";
+        const cutoverAt = "2026-12-23T17:21:52Z";   // when the key went live
         const reason = "FILL IN: why the key was rotated and who authorized it";
         const { API_BASE_URL } = await import("/js/config.js");
         const url = API_BASE_URL + "/api/v1/admin/serpapi/key-cutovers";
@@ -679,22 +745,28 @@ stays a separate limit.
         };
         const now = (await (await fetch(url, { headers })).json()).data || {};
         if (reason.startsWith("FILL IN") || now.active_key_fingerprint !== expected
-            || !now.active_key_first_seen_at || (now.cutovers || []).length) {
+            || !now.active_key_first_seen_at || (now.cutovers || []).length
+            || new Date(now.active_key_first_seen_at) < new Date(cutoverAt)) {
           console.log("STOPPED: nothing was recorded"); return;
         }
         const r = await fetch(url, { method: "POST", headers, body: JSON.stringify({
-          cutover_at: now.active_key_first_seen_at,
+          cutover_at: cutoverAt,
           key_fingerprint: expected, reason }) });
         console.log(r.status, JSON.stringify(await r.json(), null, 2));
       })();
       ```
-- [ ] The result is 200. Cutover ID: ______  Cutover time: ______
+- [ ] The result is 200. Cutover ID: ______  Cutover time: ______ (must be
+      2026-12-23 17:21:52 UTC)
       Searches left, confirmed by SerpAPI: ______
 - [ ] If it is refused, nothing was recorded. Read the message and fix the cause;
       do not retry with a different time.
 - [ ] Run the "Safe admin access" snippet again: `key_cutover.applied` is true,
       `used_cycle` contains only usage finished since the cutover plus unfinished
       jobs, and the limits are still 8, 56 and 250.
+- [ ] Before 16 January 2027, `used_cycle` is **at least 8**: it includes the 8 searches
+      of 24 December 2026 and all later ones. If it is lower, stop: usage of the new
+      key is missing. (From 16 January a new billing cycle starts and the count begins
+      again.)
 
 ## 8. Merge to `main` and verify Vercel
 
@@ -702,11 +774,11 @@ Only after every box in steps 7 and 7a is ticked.
 
 - [ ] Merge `feat/radio-intelligence` into `main`. Merge commit: ______
 - [ ] The merged files equal the deployed backend commit:
-      `git diff --stat <full SHA of commit 4> origin/main` prints nothing. If it
+      `git diff --stat <full SHA of commit 5> origin/main` prints nothing. If it
       prints anything, stop and review it.
 - [ ] Do not delete the feature branch until step 11 is complete and Railway
       is confirmed not to depend on it.
-- [ ] Railway is still running the release commit from step 6, or a deployment
+- [ ] Railway is still running commit 5 from step 6, or a deployment
       of identical files.
 - [ ] Vercel deployed the merge commit to production. If it did not deploy
       automatically, deploy it from the dashboard (build
@@ -807,10 +879,11 @@ searches. With the settings from step 3:
 
 | Record | Value |
 | --- | --- |
-| Release commit (backend): full SHA of commit 4 | ______ |
+| Release commit (backend): full SHA of commit 5 | ______ |
 | Merge commit on `main` | ______ |
-| Railway deployment ID, new / previous | ______ / ______ |
-| Key cutover ID, time (UTC), authorized by | ______ |
+| Railway deployment ID, new / previous | ______ / `697584f0-9f46-45cd-84e1-ec3e92b3a882` |
+| Railway running commit, new (must equal the full SHA of commit 5) / previous | ______ / `4915ee568b71d5e9800e3362b834b61ff601f2ea` |
+| Key cutover ID, time (UTC), authorized by | ______ / 2026-12-23 17:21:52 / ______ |
 | Vercel deployment ID, new / previous | ______ / ______ |
 | n8n station workflow ID, new / old | ______ / `ljncRAJTf5APOOPH` (inactive; export recorded in step 3) |
 | Backup location or ID | ______ |
@@ -844,10 +917,11 @@ it would use the NEW key. With the former value of `50` it could use up that key
 in about five days.
 
 - [ ] The live value of `MIE_SERPAPI_DAILY_REQUEST_BUDGET` is `8`, checked now and
-      not from memory. If it is not, set it to `8` and confirm it is live
-      **before** starting the old backend. If the previous Railway deployment is
-      restored with its own saved variables, it may bring back `50` and the old
-      key: deploy commit `442fa36` with the current variables instead.
+      not from memory. If it is not, save it as `8` with deploys skipped
+      **before** starting the old backend.
+- [ ] **Never restore the deployments `2f14ac13` or `5a7ce930`.** Both ran with a daily
+      limit of `50`, and `5a7ce930` also ran with the old key. Restoring a deployment
+      can bring back its own saved variables.
 
 ### Order
 
@@ -862,14 +936,20 @@ Do the steps in this order. Skip a step only if that part was never released.
          revert the merge, so a later push does not redeploy the new frontend.
          If going back to the previous deployment is not possible, pause
          `main` deployments first, then resolve it.
-3. **Roll back Railway** to the previous backend release recorded in step 3
-   (expected `442fa36`).
+3. **Roll back Railway** to the previous backend release: commit
+   `4915ee568b71d5e9800e3362b834b61ff601f2ea` (previously deployment
+   `697584f0-9f46-45cd-84e1-ec3e92b3a882`). Deploy that exact full SHA with the
+   current variables, as in step 6. Do not use the generic Deploy button, a branch
+   name or the pinned commit: after step 8, `main` contains the new backend.
    - [ ] The daily budget is confirmed to be `8` (see above).
    - [ ] Run the stranded-job inventory first; this restart can strand jobs
          too.
    - [ ] `GET /api/v1/health` returns 200. `schema_version` stays 24; that is
          expected.
-   - [ ] The live daily budget is still `8` after the rollback.
+   - [ ] The running deployment's commit equals that full SHA. New deployment
+         ID: ______
+   - [ ] The live daily budget is still `8` after the rollback, and the key
+         fingerprint is still `8b7d2591031e`.
 
 Afterwards:
 
@@ -894,9 +974,9 @@ Afterwards:
 
 A normal application rollback does **not** need a database rollback. 0022, 0023
 and 0024 only add columns, tables, indexes, functions and triggers. The storage
-code of the old backend (`442fa36`) was tested against a disposable database at
-schema version 24: it started and read jobs normally. (Settled jobs were tested
-at version 23.)
+code of the old backend (tested as `442fa36`, identical in `4915ee5`) was tested
+against a disposable database at schema version 24: it started and read jobs
+normally. (Settled jobs were tested at version 23.)
 That test covered startup and reading jobs, not every feature; the production
 owner accepted this limit before step 1. After a rollback, check sign-in, the
 dashboard, a station and the admin pages by hand. Settlements made
